@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tatlı Sözlük Sync</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <strong>Tatlı Sözlük</strong>
+      <span class="muted">Cookie Sync</span>
+    </header>
+
+    <p id="configWarn" class="warn hidden">Options’tan API URL ve ADMIN_TOKEN kaydedin.</p>
+
+    <dl class="meta">
+      <div>
+        <dt>Ekşi cookie</dt>
+        <dd id="cookieCount">—</dd>
+      </div>
+      <div>
+        <dt>Oturum</dt>
+        <dd id="sessionState">—</dd>
+      </div>
+      <div>
+        <dt>Son sync</dt>
+        <dd id="lastSync">—</dd>
+      </div>
+    </dl>
+
+    <p id="message" class="msg hidden"></p>
+
+    <div class="actions">
+      <button id="syncBtn" type="button">Cookie’yi senkronize et</button>
+      <button id="checkBtn" type="button" class="secondary">Şimdi kontrol et</button>
+    </div>
+
+    <footer>
+      <a href="#" id="openOptions">Ayarlar</a>
+    </footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
