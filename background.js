@@ -64,15 +64,18 @@ async function setProgress(progress) {
 const ACTIVE_PHASES = new Set(['gundem', 'agenda', 'topic', 'queue']);
 
 async function resolveProgress() {
-  const { syncProgress } = await chrome.storage.local.get({ syncProgress: null });
+  const { syncProgress, topicQueue } = await chrome.storage.local.get({ syncProgress: null, topicQueue: [] });
   if (syncRunning) return syncProgress;
   if (!syncProgress?.phase || !ACTIVE_PHASES.has(syncProgress.phase)) return syncProgress;
 
-  const stuckMsg = syncProgress.message
-    ? `Önceki sync yarıda kaldı (${syncProgress.message}). Tekrar senkronize edin.`
-    : 'Önceki sync yarıda kaldı (arka plan durdu). Tekrar senkronize edin.';
+  const qLen = Array.isArray(topicQueue) ? topicQueue.length : 0;
+  const stuckMsg = qLen
+    ? `Önceki sync yarıda kaldı; kuyrukta ${qLen} iş var — otomatik denenecek.`
+    : syncProgress.message
+      ? `Önceki sync yarıda kaldı (${syncProgress.message}).`
+      : 'Önceki sync yarıda kaldı (arka plan durdu).';
   const cleared = {
-    phase: 'error',
+    phase: qLen ? 'done' : 'error',
     message: stuckMsg,
     topic: syncProgress.topic || 0,
     total: syncProgress.total || 0,
@@ -81,8 +84,9 @@ async function resolveProgress() {
   await chrome.storage.local.set({
     syncProgress: cleared,
     lastSyncAt: new Date().toISOString(),
-    lastSyncOk: false,
-    lastSyncError: stuckMsg,
+    // Queue left ⇒ not a hard failure; next tick / drain will continue.
+    lastSyncOk: qLen > 0 ? true : false,
+    lastSyncError: qLen > 0 ? null : stuckMsg,
   });
   return cleared;
 }
@@ -544,10 +548,12 @@ async function staleRotationJobs(topics, settings) {
   return jobs.slice(0, 4);
 }
 
+const MAX_JOB_ATTEMPTS = 3;
+
 async function processTopicQueue(settings) {
   const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
   let queue = Array.isArray(topicQueue) ? [...topicQueue] : [];
-  if (!queue.length) return { processed: 0 };
+  if (!queue.length) return { processed: 0, ok: 0, failed: 0, remaining: 0 };
 
   const parallel = settings.maxParallel || DEFAULT_PARALLEL;
   const batch = queue.splice(0, parallel);
@@ -560,6 +566,7 @@ async function processTopicQueue(settings) {
     total: batch.length + queue.length,
   });
 
+  const retry = [];
   const results = await Promise.all(
     batch.map(async (job) => {
       try {
@@ -575,25 +582,65 @@ async function processTopicQueue(settings) {
         await markTopicFetched(job.slug, job.mode);
         return { ok: true, slug: job.slug, n: entries.length };
       } catch (err) {
-        console.warn('[tatli] queue job failed', job.slug, err.message);
-        return { ok: false, slug: job.slug, error: err.message };
+        const attempts = (job.attempts || 0) + 1;
+        console.warn('[tatli] queue job failed', job.slug, err.message, `attempt=${attempts}`);
+        if (attempts < MAX_JOB_ATTEMPTS) {
+          retry.push({ ...job, attempts, mode: attempts >= 2 ? 'light' : job.mode });
+        }
+        return { ok: false, slug: job.slug, error: err.message, attempts };
       }
     })
   );
 
+  if (retry.length) await enqueueJobs(retry);
+
   const left = (await chrome.storage.local.get({ topicQueue: [] })).topicQueue || [];
   if (left.length) {
-    // Drain remaining batches before releasing the tick lock.
     return processTopicQueue(settings);
   }
 
+  const okN = results.filter((r) => r.ok).length;
+  const failN = results.filter((r) => !r.ok).length;
+  const lastErr = results.find((r) => !r.ok)?.error;
   await setProgress({
-    phase: 'done',
-    message: `Canlı güncelleme: ${results.filter((r) => r.ok).length} başlık işlendi`,
+    phase: failN && !okN ? 'error' : 'done',
+    message: failN
+      ? `Kuyruk: ${okN} ok, ${failN} hata${lastErr ? ` (${lastErr})` : ''}`
+      : `Canlı güncelleme: ${okN} başlık işlendi`,
     topic: results.length,
     total: results.length,
   });
-  return { processed: results.length, results, remaining: 0 };
+  return { processed: results.length, ok: okN, failed: failN, remaining: 0, lastErr };
+}
+
+/** Drain leftover queue without a full agenda refresh. */
+async function drainQueueOnly() {
+  if (syncRunning) return { skipped: true, reason: 'busy' };
+  const settings = await getSettings();
+  if (!settings.adminToken) return { skipped: true, reason: 'no-token' };
+  const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
+  if (!Array.isArray(topicQueue) || !topicQueue.length) return { skipped: true, reason: 'empty' };
+
+  syncRunning = true;
+  try {
+    if ((await cookieCount()) === 0) throw new Error('Ekşi cookie yok — eksisozluk.com’u bu tarayıcıda açın');
+    const result = await processTopicQueue(settings);
+    if (result.failed && !result.ok) {
+      await setLastSync({ ok: false, error: result.lastErr || 'Kuyruk işleri başarısız' });
+    } else {
+      await setLastSync({
+        ok: true,
+        error: result.failed ? `Kısmi kuyruk: ${result.failed} hata` : null,
+      });
+    }
+    return { ok: true, ...result };
+  } catch (e) {
+    await setLastSync({ ok: false, error: e.message });
+    await setProgress({ phase: 'error', message: e.message, topic: 0, total: 0 });
+    return { ok: false, error: e.message };
+  } finally {
+    syncRunning = false;
+  }
 }
 
 /** Near-live tick: agenda poll + diff + selective queue. */
@@ -601,10 +648,19 @@ async function runAgendaTick() {
   if (syncRunning) return { skipped: true, reason: 'busy' };
   syncRunning = true;
   const settings = await getSettings();
+  let agendaOk = false;
+  let topicCount = 0;
+  let queued = 0;
 
   try {
     if (!settings.adminToken) throw new Error('Options’ta ADMIN_TOKEN kaydedin');
     if ((await cookieCount()) === 0) throw new Error('Ekşi cookie yok — eksisozluk.com’u bu tarayıcıda açın');
+
+    // Always try leftover queue first so a prior interrupt doesn't leave "Hata · kuyruk N"
+    const prior = (await chrome.storage.local.get({ topicQueue: [] })).topicQueue || [];
+    if (prior.length) {
+      await processTopicQueue(settings);
+    }
 
     await setProgress({ phase: 'agenda', message: 'Gündem kontrol ediliyor…', topic: 0, total: TOPIC_LIMIT });
     const agendaHtml = await politeEksiFetch('/basliklar/gundem');
@@ -612,6 +668,8 @@ async function runAgendaTick() {
     if (!topics.length) throw new Error('Gündem listesi okunamadı');
 
     await adminFetch(settings, '/api/agenda', { topics });
+    agendaOk = true;
+    topicCount = topics.length;
 
     const prevSnap = settings.agendaSnapshot;
     const diffJobs = diffAgenda(prevSnap, topics);
@@ -620,28 +678,26 @@ async function runAgendaTick() {
     await chrome.storage.local.set({ agendaSnapshot: snapshotFromTopics(topics) });
 
     const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
-    const qLen = Array.isArray(topicQueue) ? topicQueue.length : 0;
+    queued = Array.isArray(topicQueue) ? topicQueue.length : 0;
 
-    if (qLen) {
-      // Release busy flag for queue drain that sets its own progress; keep syncRunning until first batch starts
-      const drain = processTopicQueue(settings);
-      globalThis.__tatliSync = drain;
-      await drain;
+    if (queued) {
+      await processTopicQueue(settings);
     } else {
       await setProgress({
         phase: 'done',
-        message: `Gündem güncel (${topics.length} başlık, entry değişmedi)`,
+        message: `Gündem güncel (${topics.length} başlık)`,
         topic: topics.length,
         total: topics.length,
       });
     }
 
     await setLastSync({ ok: true, error: null });
-    return { ok: true, topicCount: topics.length, queued: qLen };
+    return { ok: true, topicCount, queued };
   } catch (e) {
+    // If agenda failed but we already drained some queue, don't hide that — still record error.
     await setLastSync({ ok: false, error: e.message });
     await setProgress({ phase: 'error', message: e.message, topic: 0, total: 0 });
-    return { ok: false, error: e.message };
+    return { ok: false, error: e.message, agendaOk, topicCount };
   } finally {
     syncRunning = false;
   }
@@ -746,6 +802,14 @@ async function checkAndSync() {
 async function getState() {
   const syncProgress = await resolveProgress();
   const settings = await getSettings();
+  const queueLength = settings.topicQueue.length;
+
+  // Resume leftover queue after SW restart (fire-and-forget).
+  if (!syncRunning && queueLength > 0) {
+    const p = drainQueueOnly().catch((e) => console.warn('[tatli] auto-drain', e.message));
+    globalThis.__tatliSync = p;
+  }
+
   let status = null;
   let statusError = null;
   try {
@@ -768,7 +832,7 @@ async function getState() {
     cookieCount: await cookieCount(),
     syncRunning,
     syncProgress,
-    queueLength: settings.topicQueue.length,
+    queueLength,
   };
 }
 
@@ -797,6 +861,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'SYNC_WAIT') return { ok: true, result: await runSyncJob() };
     if (msg?.type === 'CHECK_AND_SYNC') return { ok: true, result: await checkAndSync() };
     if (msg?.type === 'RESET_SYNC') return resetSyncState();
+    if (msg?.type === 'DRAIN_QUEUE') return { ok: true, result: await drainQueueOnly() };
     if (msg?.type === 'RELOAD_ALARMS') {
       const settings = await getSettings();
       await ensureAlarms(settings);

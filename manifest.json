@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Tatlı Sözlük Cookie Sync",
-  "version": "1.9.0",
-  "description": "Yakın-canlı gündem poll + seçici paralel entry sync.",
+  "version": "1.9.1",
+  "description": "Yakın-canlı sync; kuyruk kesilince otomatik devam / retry.",
   "permissions": ["cookies", "storage", "alarms"],
   "host_permissions": [
     "https://eksisozluk.com/*",

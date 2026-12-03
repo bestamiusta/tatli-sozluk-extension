@@ -36,7 +36,7 @@ function setBusy(running) {
   $('syncBtn').disabled = running;
   $('checkBtn').disabled = running;
   $('resetBtn').disabled = running;
-  $('syncBtn').textContent = running ? 'Çalışıyor…' : 'Gündemi senkronize et';
+  $('syncBtn').textContent = running ? 'Çalışıyor…' : 'Tam senkronize et';
 }
 
 function renderState(state) {
@@ -73,7 +73,9 @@ function renderState(state) {
 
   setBusy(false);
 
-  if (syncProgress?.phase === 'done') {
+  if (state.queueLength > 0) {
+    setMessage(`Kuyrukta ${state.queueLength} başlık bekliyor; arka planda işleniyor…`, 'ok');
+  } else if (syncProgress?.phase === 'done') {
     setMessage(syncProgress.message || 'Tamamlandı.', 'ok');
   } else if (syncProgress?.phase === 'error' || (settings.lastSyncOk === false && settings.lastSyncError)) {
     setMessage(syncProgress?.message || settings.lastSyncError || 'Hata', 'err');
