@@ -245,13 +245,20 @@ function parseEntriesFromHtml(html) {
   return entries;
 }
 
-async function fetchTopicAllPages(slug, agendaEntryCount) {
-  const first = await politeEksiFetch(`/${encodeURI(slug)}`);
+/**
+ * Paginate a topic mode.
+ * @param {'nice'|'dailynice'|null} mode  nice = şukela (fav/oy); null = kronolojik
+ */
+async function fetchTopicModePages(slug, mode, agendaEntryCount) {
+  const q = mode ? `?a=${mode}` : '';
+  const first = await politeEksiFetch(`/${encodeURI(slug)}${q}`);
   const hasPagerAttr = /data-pagecount=["']?\d+/i.test(first) || /data-page-count=["']?\d+/i.test(first);
   const fromPager = parsePageCount(first);
   const fromAgenda =
-    Number.isFinite(agendaEntryCount) && agendaEntryCount > 0 ? Math.ceil(agendaEntryCount / ENTRIES_PER_PAGE) : 1;
-  // Prefer real pager when present; agenda count often overshoots and causes 404 on late pages.
+    !mode && Number.isFinite(agendaEntryCount) && agendaEntryCount > 0
+      ? Math.ceil(agendaEntryCount / ENTRIES_PER_PAGE)
+      : 1;
+  // Prefer real pager; agenda count often overshoots chronological pages.
   let targetPages = Math.min(hasPagerAttr ? fromPager : Math.max(fromPager, fromAgenda, 1), MAX_PAGES_PER_TOPIC);
 
   const entries = [];
@@ -266,7 +273,9 @@ async function fetchTopicAllPages(slug, agendaEntryCount) {
   add(parseEntriesFromHtml(first));
 
   for (let p = 2; p <= targetPages; p++) {
-    const html = await politeEksiFetch(`/${encodeURI(slug)}?p=${p}`, { allowNotFound: true });
+    const sep = mode ? `&p=${p}` : `?p=${p}`;
+    const path = mode ? `/${encodeURI(slug)}?a=${mode}${sep}` : `/${encodeURI(slug)}${sep}`;
+    const html = await politeEksiFetch(path, { allowNotFound: true });
     if (html == null) {
       targetPages = p - 1;
       break;
@@ -277,13 +286,55 @@ async function fetchTopicAllPages(slug, agendaEntryCount) {
       break;
     }
     add(pageEntries);
-    // Only extend when we did not trust a pager attribute and the last page was full
     if (!hasPagerAttr && p === targetPages && pageEntries.length >= ENTRIES_PER_PAGE && targetPages < MAX_PAGES_PER_TOPIC) {
       targetPages = Math.min(targetPages + 1, MAX_PAGES_PER_TOPIC);
     }
   }
 
-  return { entries, pageCount: Math.max(1, targetPages) };
+  return { entries, pageCount: Math.max(1, targetPages), seen };
+}
+
+/** Şukela (a=nice) + günlük şukela; boşsa kronolojik yedek. Sıra favori/oy. */
+async function fetchTopicAllPages(slug, agendaEntryCount) {
+  const byId = new Map();
+  let pageCount = 1;
+
+  const merge = (list, pages) => {
+    pageCount = Math.max(pageCount, pages || 1);
+    for (const e of list) {
+      if (!e?.entryId) continue;
+      const prev = byId.get(e.entryId);
+      if (!prev || (e.favCount || 0) >= (prev.favCount || 0)) byId.set(e.entryId, e);
+    }
+  };
+
+  // 1) Şukela — Ekşi popülerlik (favori/oy)
+  try {
+    const nice = await fetchTopicModePages(slug, 'nice', agendaEntryCount);
+    merge(nice.entries, nice.pageCount);
+  } catch (err) {
+    console.warn('[tatli] nice fetch failed', slug, err.message);
+  }
+
+  // 2) Günlük şukela — “son 24 saat” için
+  try {
+    const daily = await fetchTopicModePages(slug, 'dailynice', agendaEntryCount);
+    merge(daily.entries, daily.pageCount);
+  } catch (err) {
+    console.warn('[tatli] dailynice fetch failed', slug, err.message);
+  }
+
+  // 3) Yedek: şukela boşsa kronolojik
+  if (!byId.size) {
+    const chrono = await fetchTopicModePages(slug, null, agendaEntryCount);
+    merge(chrono.entries, chrono.pageCount);
+  }
+
+  const entries = [...byId.values()].sort(
+    (a, b) => (b.favCount || 0) - (a.favCount || 0) || String(b.entryId).localeCompare(String(a.entryId))
+  );
+  if (!entries.length) throw new Error('Entry okunamadı (şukela/kronolojik boş)');
+  return { entries, pageCount };
 }
 
 async function runSyncJob() {
