@@ -32,9 +32,12 @@
     <p id="message" class="msg hidden"></p>
 
     <div class="actions">
-      <button id="syncBtn" type="button">Gündemi senkronize et</button>
-      <p class="hint muted">Şükela + kronolojik sayfalar çekilir; birkaç dakika sürebilir. Takılırsa “Sıfırla”ya basın.</p>
-      <button id="checkBtn" type="button" class="secondary">Şimdi kontrol et</button>
+      <button id="syncBtn" type="button">Tam senkronize et</button>
+      <p class="hint muted">
+        Arka planda ~1 dk’da bir gündem kontrol edilir; değişen başlıklar kuyruğa alınır. Tam sync tüm şükelayı yeniden çeker.
+        Takılırsa Sıfırla.
+      </p>
+      <button id="checkBtn" type="button" class="secondary">Şimdi canlı tick</button>
       <button id="resetBtn" type="button" class="secondary">Takılı sync’i sıfırla</button>
     </div>
 

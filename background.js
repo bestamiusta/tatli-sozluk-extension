@@ -1,18 +1,23 @@
 const DEFAULT_API = 'https://tatli-sozluk-backend-production.up.railway.app';
-const ALARM_NAME = 'tatli-session';
-const ALARM_MINUTES = 30;
+const ALARM_AGENDA = 'tatli-agenda';
+const ALARM_SESSION = 'tatli-session';
 const EKSI = 'https://eksisozluk.com';
-const REQUEST_DELAY_MS = 650;
+const REQUEST_DELAY_MS = 700;
 const TOPIC_LIMIT = 10;
 const MAX_PAGES_PER_TOPIC = 100;
-/** Cap şükela crawl — evergreen topics can report 20k+ nice pages. */
 const MAX_NICE_PAGES = 25;
 const MAX_DAILY_NICE_PAGES = 10;
 const MAX_CHRONO_PAGES = 30;
+const MAX_LIGHT_CHRONO_PAGES = 5;
+const MAX_LIGHT_DAILY_PAGES = 5;
 const ENTRIES_PER_PAGE = 10;
+const DEFAULT_AGENDA_MINUTES = 1;
+const DEFAULT_PARALLEL = 2;
+const STALE_TOPIC_MS = 12 * 60 * 1000;
+const FULL_REFRESH_MS = 6 * 60 * 60 * 1000;
 
 let lastRequestAt = 0;
-let syncRunning = false;
+let syncRunning = false; // manual full sync OR live tick
 
 async function getSettings() {
   const data = await chrome.storage.local.get({
@@ -22,6 +27,11 @@ async function getSettings() {
     lastSyncOk: null,
     lastSyncError: null,
     syncProgress: null,
+    agendaMinutes: DEFAULT_AGENDA_MINUTES,
+    maxParallel: DEFAULT_PARALLEL,
+    agendaSnapshot: null,
+    topicFetchMeta: {},
+    topicQueue: [],
   });
   return {
     apiBaseUrl: String(data.apiBaseUrl || DEFAULT_API).replace(/\/$/, ''),
@@ -30,6 +40,11 @@ async function getSettings() {
     lastSyncOk: data.lastSyncOk,
     lastSyncError: data.lastSyncError,
     syncProgress: data.syncProgress,
+    agendaMinutes: Math.max(1, Math.min(30, parseInt(data.agendaMinutes, 10) || DEFAULT_AGENDA_MINUTES)),
+    maxParallel: Math.max(1, Math.min(3, parseInt(data.maxParallel, 10) || DEFAULT_PARALLEL)),
+    agendaSnapshot: data.agendaSnapshot || null,
+    topicFetchMeta: data.topicFetchMeta && typeof data.topicFetchMeta === 'object' ? data.topicFetchMeta : {},
+    topicQueue: Array.isArray(data.topicQueue) ? data.topicQueue : [],
   };
 }
 
@@ -42,15 +57,12 @@ async function setLastSync({ ok, error }) {
 }
 
 async function setProgress(progress) {
-  const payload = progress
-    ? { ...progress, updatedAt: new Date().toISOString() }
-    : null;
+  const payload = progress ? { ...progress, updatedAt: new Date().toISOString() } : null;
   await chrome.storage.local.set({ syncProgress: payload });
 }
 
-const ACTIVE_PHASES = new Set(['gundem', 'agenda', 'topic']);
+const ACTIVE_PHASES = new Set(['gundem', 'agenda', 'topic', 'queue']);
 
-/** MV3 SW restart mid-sync leaves phase=topic in storage while syncRunning is false. */
 async function resolveProgress() {
   const { syncProgress } = await chrome.storage.local.get({ syncProgress: null });
   if (syncRunning) return syncProgress;
@@ -79,6 +91,7 @@ async function resetSyncState() {
   syncRunning = false;
   globalThis.__tatliSync = null;
   await chrome.storage.local.set({
+    topicQueue: [],
     syncProgress: {
       phase: 'error',
       message: 'Sync sıfırlandı.',
@@ -88,6 +101,12 @@ async function resetSyncState() {
     },
   });
   return { ok: true };
+}
+
+async function ensureAlarms(settings) {
+  const mins = settings?.agendaMinutes || DEFAULT_AGENDA_MINUTES;
+  await chrome.alarms.create(ALARM_AGENDA, { periodInMinutes: mins });
+  await chrome.alarms.create(ALARM_SESSION, { periodInMinutes: Math.max(5, mins * 5) });
 }
 
 async function cookieCount() {
@@ -117,7 +136,7 @@ async function adminFetch(settings, path, body) {
 /**
  * @param {string} path
  * @param {{ allowNotFound?: boolean }} [opts]
- * @returns {Promise<string|null>} null when allowNotFound and HTTP 404
+ * @returns {Promise<string|null>}
  */
 async function politeEksiFetch(path, opts = {}) {
   const wait = lastRequestAt + REQUEST_DELAY_MS - Date.now();
@@ -134,7 +153,6 @@ async function politeEksiFetch(path, opts = {}) {
   });
   const html = await res.text();
 
-  // Past-last-page requests often 404; treat as end of pagination, not a hard failure.
   if (res.status === 404) {
     if (opts.allowNotFound) return null;
     throw new Error(`Başlık bulunamadı (HTTP 404): ${path}`);
@@ -223,7 +241,6 @@ function stripTags(s) {
   );
 }
 
-/** Keep br/links/emphasis from Ekşi .content HTML. */
 function sanitizeContentHtml(html) {
   let s = String(html || '');
   if (!s.trim()) return '';
@@ -294,11 +311,6 @@ function parseEntriesFromHtml(html) {
   return entries;
 }
 
-/**
- * Paginate a topic mode. Order of returned entries = Ekşi page order (şükela score).
- * @param {'nice'|'dailynice'|null} mode
- * @param {number} maxPages
- */
 async function fetchTopicModePages(slug, mode, agendaEntryCount, maxPages = MAX_PAGES_PER_TOPIC) {
   const q = mode ? `?a=${mode}` : '';
   const first = await politeEksiFetch(`/${encodeURI(slug)}${q}`);
@@ -308,7 +320,6 @@ async function fetchTopicModePages(slug, mode, agendaEntryCount, maxPages = MAX_
     !mode && Number.isFinite(agendaEntryCount) && agendaEntryCount > 0
       ? Math.ceil(agendaEntryCount / ENTRIES_PER_PAGE)
       : 1;
-  // Prefer real pager; never trust huge nice pagecounts without a hard cap.
   let targetPages = Math.min(hasPagerAttr ? fromPager : Math.max(fromPager, fromAgenda, 1), maxPages);
 
   const entries = [];
@@ -343,75 +354,6 @@ async function fetchTopicModePages(slug, mode, agendaEntryCount, maxPages = MAX_
   return { entries, pageCount: Math.max(1, targetPages) };
 }
 
-/**
- * Ekşi şükela: server-side vote score (≠ favori).
- * Preserve ?a=nice / ?a=dailynice order via niceRank / dailyNiceRank.
- */
-async function fetchTopicAllPages(slug, agendaEntryCount) {
-  const byId = new Map();
-  let pageCount = 1;
-
-  const upsert = (e, patch) => {
-    if (!e?.entryId) return;
-    const prev = byId.get(e.entryId) || {
-      entryId: e.entryId,
-      author: e.author,
-      favCount: e.favCount,
-      content: e.content,
-      date: e.date,
-      niceRank: null,
-      dailyNiceRank: null,
-    };
-    byId.set(e.entryId, {
-      ...prev,
-      author: e.author || prev.author,
-      favCount: Math.max(prev.favCount || 0, e.favCount || 0),
-      content: e.content || prev.content,
-      date: e.date || prev.date,
-      ...patch,
-    });
-  };
-
-  // 1) Şükela tümü — Ekşi'nin kendi sırası
-  try {
-    const nice = await fetchTopicModePages(slug, 'nice', agendaEntryCount, MAX_NICE_PAGES);
-    pageCount = Math.max(pageCount, nice.pageCount);
-    nice.entries.forEach((e, i) => upsert(e, { niceRank: i + 1 }));
-  } catch (err) {
-    console.warn('[tatli] nice fetch failed', slug, err.message);
-  }
-
-  // 2) Şükela son 24 saat
-  try {
-    const daily = await fetchTopicModePages(slug, 'dailynice', agendaEntryCount, MAX_DAILY_NICE_PAGES);
-    pageCount = Math.max(pageCount, daily.pageCount);
-    daily.entries.forEach((e, i) => upsert(e, { dailyNiceRank: i + 1 }));
-  } catch (err) {
-    console.warn('[tatli] dailynice fetch failed', slug, err.message);
-  }
-
-  // 3) Kronolojik (şükelasız) — son sayfalardan geriye (yeniler)
-  try {
-    const chrono = await fetchChronologicalRecent(slug, agendaEntryCount, MAX_CHRONO_PAGES);
-    pageCount = Math.max(pageCount, chrono.pageCount);
-    chrono.entries.forEach((e) => upsert(e, {}));
-  } catch (err) {
-    console.warn('[tatli] chrono fetch failed', slug, err.message);
-  }
-
-  if (!byId.size) throw new Error('Entry okunamadı (şükela/kronolojik boş)');
-
-  const rankOrInf = (n) => (n == null || n <= 0 ? Number.POSITIVE_INFINITY : n);
-  const entries = [...byId.values()].sort(
-    (a, b) =>
-      rankOrInf(a.niceRank) - rankOrInf(b.niceRank) ||
-      rankOrInf(a.dailyNiceRank) - rankOrInf(b.dailyNiceRank) ||
-      String(b.entryId).localeCompare(String(a.entryId))
-  );
-  return { entries, pageCount };
-}
-
-/** Bare /slug often lands on last page (newest). Walk backward for recent chrono. */
 async function fetchChronologicalRecent(slug, agendaEntryCount, maxPages) {
   const first = await politeEksiFetch(`/${encodeURI(slug)}`);
   const totalFromPager = parsePageCount(first);
@@ -445,6 +387,267 @@ async function fetchChronologicalRecent(slug, agendaEntryCount, maxPages) {
   return { entries, pageCount: Math.min(maxPages, totalPages) };
 }
 
+function upsertEntryMap(byId, e, patch) {
+  if (!e?.entryId) return;
+  const prev = byId.get(e.entryId) || {
+    entryId: e.entryId,
+    author: e.author,
+    favCount: e.favCount,
+    content: e.content,
+    date: e.date,
+    niceRank: null,
+    dailyNiceRank: null,
+  };
+  byId.set(e.entryId, {
+    ...prev,
+    author: e.author || prev.author,
+    favCount: Math.max(prev.favCount || 0, e.favCount || 0),
+    content: e.content || prev.content,
+    date: e.date || prev.date,
+    ...patch,
+  });
+}
+
+/** Full şükela + chrono crawl (manual / new topic). */
+async function fetchTopicFull(slug, agendaEntryCount) {
+  const byId = new Map();
+  let pageCount = 1;
+
+  try {
+    const nice = await fetchTopicModePages(slug, 'nice', agendaEntryCount, MAX_NICE_PAGES);
+    pageCount = Math.max(pageCount, nice.pageCount);
+    nice.entries.forEach((e, i) => upsertEntryMap(byId, e, { niceRank: i + 1 }));
+  } catch (err) {
+    console.warn('[tatli] nice fetch failed', slug, err.message);
+  }
+
+  try {
+    const daily = await fetchTopicModePages(slug, 'dailynice', agendaEntryCount, MAX_DAILY_NICE_PAGES);
+    pageCount = Math.max(pageCount, daily.pageCount);
+    daily.entries.forEach((e, i) => upsertEntryMap(byId, e, { dailyNiceRank: i + 1 }));
+  } catch (err) {
+    console.warn('[tatli] dailynice fetch failed', slug, err.message);
+  }
+
+  try {
+    const chrono = await fetchChronologicalRecent(slug, agendaEntryCount, MAX_CHRONO_PAGES);
+    pageCount = Math.max(pageCount, chrono.pageCount);
+    chrono.entries.forEach((e) => upsertEntryMap(byId, e, {}));
+  } catch (err) {
+    console.warn('[tatli] chrono fetch failed', slug, err.message);
+  }
+
+  if (!byId.size) throw new Error('Entry okunamadı (şükela/kronolojik boş)');
+  const rankOrInf = (n) => (n == null || n <= 0 ? Number.POSITIVE_INFINITY : n);
+  const entries = [...byId.values()].sort(
+    (a, b) =>
+      rankOrInf(a.niceRank) - rankOrInf(b.niceRank) ||
+      rankOrInf(a.dailyNiceRank) - rankOrInf(b.dailyNiceRank) ||
+      String(b.entryId).localeCompare(String(a.entryId))
+  );
+  return { entries, pageCount };
+}
+
+/** Light live refresh: dailynice + recent chrono (merge on server). */
+async function fetchTopicLight(slug, agendaEntryCount) {
+  const byId = new Map();
+  let pageCount = 1;
+
+  try {
+    const daily = await fetchTopicModePages(slug, 'dailynice', agendaEntryCount, MAX_LIGHT_DAILY_PAGES);
+    pageCount = Math.max(pageCount, daily.pageCount);
+    daily.entries.forEach((e, i) => upsertEntryMap(byId, e, { dailyNiceRank: i + 1 }));
+  } catch (err) {
+    console.warn('[tatli] light dailynice failed', slug, err.message);
+  }
+
+  try {
+    const chrono = await fetchChronologicalRecent(slug, agendaEntryCount, MAX_LIGHT_CHRONO_PAGES);
+    pageCount = Math.max(pageCount, chrono.pageCount);
+    chrono.entries.forEach((e) => upsertEntryMap(byId, e, {}));
+  } catch (err) {
+    console.warn('[tatli] light chrono failed', slug, err.message);
+  }
+
+  if (!byId.size) throw new Error('Entry okunamadı (light)');
+  return { entries: [...byId.values()], pageCount };
+}
+
+function snapshotFromTopics(topics) {
+  const snap = {};
+  for (const t of topics) {
+    snap[t.slug] = { rank: t.rank, entryCount: t.entryCount ?? null, title: t.title };
+  }
+  return snap;
+}
+
+function diffAgenda(prevSnap, topics) {
+  const prev = prevSnap || {};
+  const jobs = [];
+
+  for (const t of topics) {
+    const old = prev[t.slug];
+    if (!old) {
+      jobs.push({ ...t, mode: 'full', reason: 'new' });
+      continue;
+    }
+    const oldCount = old.entryCount;
+    const newCount = t.entryCount;
+    if (Number.isFinite(oldCount) && Number.isFinite(newCount) && newCount > oldCount) {
+      jobs.push({ ...t, mode: 'light', reason: 'count+' });
+    }
+  }
+  return jobs;
+}
+
+async function enqueueJobs(jobs) {
+  if (!jobs.length) return;
+  const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
+  const queue = Array.isArray(topicQueue) ? [...topicQueue] : [];
+  const bySlug = new Map(queue.map((j) => [j.slug, j]));
+  for (const job of jobs) {
+    const prev = bySlug.get(job.slug);
+    // Prefer full over light if both queued
+    if (!prev || (prev.mode === 'light' && job.mode === 'full')) {
+      bySlug.set(job.slug, job);
+    }
+  }
+  await chrome.storage.local.set({ topicQueue: [...bySlug.values()] });
+}
+
+async function markTopicFetched(slug, mode) {
+  const { topicFetchMeta } = await chrome.storage.local.get({ topicFetchMeta: {} });
+  const meta = { ...(topicFetchMeta || {}) };
+  const now = new Date().toISOString();
+  meta[slug] = {
+    ...(meta[slug] || {}),
+    lastFetchedAt: now,
+    ...(mode === 'full' ? { lastFullAt: now } : {}),
+  };
+  await chrome.storage.local.set({ topicFetchMeta: meta });
+}
+
+async function staleRotationJobs(topics, settings) {
+  const meta = settings.topicFetchMeta || {};
+  const now = Date.now();
+  const jobs = [];
+  for (const t of topics) {
+    const m = meta[t.slug];
+    const last = m?.lastFetchedAt ? Date.parse(m.lastFetchedAt) : 0;
+    const lastFull = m?.lastFullAt ? Date.parse(m.lastFullAt) : 0;
+    if (!last || now - last > STALE_TOPIC_MS) {
+      const wantFull = !lastFull || now - lastFull > FULL_REFRESH_MS;
+      jobs.push({ ...t, mode: wantFull ? 'full' : 'light', reason: wantFull ? 'stale-full' : 'stale' });
+    }
+  }
+  // Cap rotation per tick to avoid huge queues
+  return jobs.slice(0, 4);
+}
+
+async function processTopicQueue(settings) {
+  const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
+  let queue = Array.isArray(topicQueue) ? [...topicQueue] : [];
+  if (!queue.length) return { processed: 0 };
+
+  const parallel = settings.maxParallel || DEFAULT_PARALLEL;
+  const batch = queue.splice(0, parallel);
+  await chrome.storage.local.set({ topicQueue: queue });
+
+  await setProgress({
+    phase: 'queue',
+    message: `Kuyruk: ${batch.map((j) => j.title || j.slug).join(', ')} (${queue.length} kaldı)`,
+    topic: batch.length,
+    total: batch.length + queue.length,
+  });
+
+  const results = await Promise.all(
+    batch.map(async (job) => {
+      try {
+        const fetchFn = job.mode === 'full' ? fetchTopicFull : fetchTopicLight;
+        const { entries, pageCount } = await fetchFn(job.slug, job.entryCount);
+        await adminFetch(settings, '/api/ingest-topic', {
+          ...job,
+          entries,
+          pageCount,
+          inAgenda: true,
+          merge: job.mode === 'light',
+        });
+        await markTopicFetched(job.slug, job.mode);
+        return { ok: true, slug: job.slug, n: entries.length };
+      } catch (err) {
+        console.warn('[tatli] queue job failed', job.slug, err.message);
+        return { ok: false, slug: job.slug, error: err.message };
+      }
+    })
+  );
+
+  const left = (await chrome.storage.local.get({ topicQueue: [] })).topicQueue || [];
+  if (left.length) {
+    // Drain remaining batches before releasing the tick lock.
+    return processTopicQueue(settings);
+  }
+
+  await setProgress({
+    phase: 'done',
+    message: `Canlı güncelleme: ${results.filter((r) => r.ok).length} başlık işlendi`,
+    topic: results.length,
+    total: results.length,
+  });
+  return { processed: results.length, results, remaining: 0 };
+}
+
+/** Near-live tick: agenda poll + diff + selective queue. */
+async function runAgendaTick() {
+  if (syncRunning) return { skipped: true, reason: 'busy' };
+  syncRunning = true;
+  const settings = await getSettings();
+
+  try {
+    if (!settings.adminToken) throw new Error('Options’ta ADMIN_TOKEN kaydedin');
+    if ((await cookieCount()) === 0) throw new Error('Ekşi cookie yok — eksisozluk.com’u bu tarayıcıda açın');
+
+    await setProgress({ phase: 'agenda', message: 'Gündem kontrol ediliyor…', topic: 0, total: TOPIC_LIMIT });
+    const agendaHtml = await politeEksiFetch('/basliklar/gundem');
+    const topics = extractTopics(agendaHtml, TOPIC_LIMIT);
+    if (!topics.length) throw new Error('Gündem listesi okunamadı');
+
+    await adminFetch(settings, '/api/agenda', { topics });
+
+    const prevSnap = settings.agendaSnapshot;
+    const diffJobs = diffAgenda(prevSnap, topics);
+    const rotJobs = await staleRotationJobs(topics, settings);
+    await enqueueJobs([...diffJobs, ...rotJobs]);
+    await chrome.storage.local.set({ agendaSnapshot: snapshotFromTopics(topics) });
+
+    const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
+    const qLen = Array.isArray(topicQueue) ? topicQueue.length : 0;
+
+    if (qLen) {
+      // Release busy flag for queue drain that sets its own progress; keep syncRunning until first batch starts
+      const drain = processTopicQueue(settings);
+      globalThis.__tatliSync = drain;
+      await drain;
+    } else {
+      await setProgress({
+        phase: 'done',
+        message: `Gündem güncel (${topics.length} başlık, entry değişmedi)`,
+        topic: topics.length,
+        total: topics.length,
+      });
+    }
+
+    await setLastSync({ ok: true, error: null });
+    return { ok: true, topicCount: topics.length, queued: qLen };
+  } catch (e) {
+    await setLastSync({ ok: false, error: e.message });
+    await setProgress({ phase: 'error', message: e.message, topic: 0, total: 0 });
+    return { ok: false, error: e.message };
+  } finally {
+    syncRunning = false;
+  }
+}
+
+/** Manual full sync of all agenda topics. */
 async function runSyncJob() {
   if (syncRunning) return { skipped: true, reason: 'already-running' };
   syncRunning = true;
@@ -463,30 +666,31 @@ async function runSyncJob() {
 
     await setProgress({ phase: 'agenda', message: 'Gündem sıralaması kaydediliyor…', topic: 0, total: topics.length });
     await adminFetch(settings, '/api/agenda', { topics });
+    await chrome.storage.local.set({ agendaSnapshot: snapshotFromTopics(topics), topicQueue: [] });
 
     const skipped = [];
     for (let i = 0; i < topics.length; i++) {
       const t = topics[i];
-      const pagesHint = t.entryCount ? Math.ceil(t.entryCount / ENTRIES_PER_PAGE) : '?';
       await setProgress({
         phase: 'topic',
-        message: `${i + 1}/${topics.length}: ${t.title} (~${pagesHint} sayfa)`,
+        message: `${i + 1}/${topics.length}: ${t.title}`,
         topic: i + 1,
         total: topics.length,
         slug: t.slug,
       });
       try {
-        const { entries, pageCount } = await fetchTopicAllPages(t.slug, t.entryCount);
+        const { entries, pageCount } = await fetchTopicFull(t.slug, t.entryCount);
         await adminFetch(settings, '/api/ingest-topic', {
           ...t,
           entries,
           pageCount,
           inAgenda: true,
+          merge: false,
         });
+        await markTopicFetched(t.slug, 'full');
         totalEntries += entries.length;
         totalPages += pageCount;
       } catch (topicErr) {
-        // Don't abort the whole sync for one bad/missing topic
         skipped.push(`${t.slug}: ${topicErr.message}`);
         console.warn('[tatli] topic skip', t.slug, topicErr.message);
       }
@@ -516,26 +720,27 @@ async function runSyncJob() {
 
 async function startSync() {
   if (syncRunning) return { started: false, reason: 'already-running' };
-  // Fire-and-forget so popup can close; SW keeps working while fetches run.
   const promise = runSyncJob().catch((e) => {
     console.warn('[tatli] sync failed', e.message);
   });
-  // Keep a reference so Chromium is less likely to GC mid-flight
   globalThis.__tatliSync = promise;
   return { started: true };
 }
 
+async function startLiveTick() {
+  if (syncRunning) return { started: false, reason: 'already-running' };
+  const promise = runAgendaTick().catch((e) => {
+    console.warn('[tatli] agenda tick failed', e.message);
+  });
+  globalThis.__tatliSync = promise;
+  return { started: true };
+}
+
+/** Always run agenda tick (even if session healthy). */
 async function checkAndSync() {
   const settings = await getSettings();
   if (!settings.adminToken) return { skipped: true, reason: 'no-token' };
-  let status;
-  try {
-    status = await fetchStatus(settings);
-  } catch (e) {
-    return { skipped: true, reason: e.message };
-  }
-  if (status.sessionConfigured && status.sessionHealthy) return { skipped: true, reason: 'healthy', status };
-  return startSync();
+  return startLiveTick();
 }
 
 async function getState() {
@@ -555,35 +760,48 @@ async function getState() {
       lastSyncAt: settings.lastSyncAt,
       lastSyncOk: settings.lastSyncOk,
       lastSyncError: settings.lastSyncError,
+      agendaMinutes: settings.agendaMinutes,
+      maxParallel: settings.maxParallel,
     },
     status,
     statusError,
     cookieCount: await cookieCount(),
     syncRunning,
     syncProgress,
+    queueLength: settings.topicQueue.length,
   };
 }
 
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_MINUTES });
+chrome.runtime.onInstalled.addListener(async () => {
+  const settings = await getSettings();
+  await ensureAlarms(settings);
   resolveProgress().catch(() => {});
 });
-chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_MINUTES });
+chrome.runtime.onStartup.addListener(async () => {
+  const settings = await getSettings();
+  await ensureAlarms(settings);
   resolveProgress().catch(() => {});
 });
+
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name !== ALARM_NAME) return;
-  checkAndSync().catch(() => {});
+  if (alarm.name === ALARM_AGENDA || alarm.name === ALARM_SESSION) {
+    checkAndSync().catch(() => {});
+  }
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     if (msg?.type === 'GET_STATE') return getState();
     if (msg?.type === 'SYNC') return { ok: true, result: await startSync() };
+    if (msg?.type === 'LIVE_TICK') return { ok: true, result: await startLiveTick() };
     if (msg?.type === 'SYNC_WAIT') return { ok: true, result: await runSyncJob() };
     if (msg?.type === 'CHECK_AND_SYNC') return { ok: true, result: await checkAndSync() };
     if (msg?.type === 'RESET_SYNC') return resetSyncState();
+    if (msg?.type === 'RELOAD_ALARMS') {
+      const settings = await getSettings();
+      await ensureAlarms(settings);
+      return { ok: true, agendaMinutes: settings.agendaMinutes, maxParallel: settings.maxParallel };
+    }
     throw new Error('Bilinmeyen mesaj');
   })()
     .then((data) => sendResponse({ ok: true, data }))

@@ -60,7 +60,8 @@ function renderState(state) {
     $('lastSync').textContent = '—';
   } else {
     const mark = settings.lastSyncOk ? 'OK' : 'Hata';
-    $('lastSync').textContent = `${mark} · ${fmtTime(settings.lastSyncAt)}`;
+    const q = state.queueLength ? ` · kuyruk ${state.queueLength}` : '';
+    $('lastSync').textContent = `${mark} · ${fmtTime(settings.lastSyncAt)}${q}`;
   }
 
   // Only trust in-memory syncRunning — storage phase alone can be stale after SW restart.
@@ -117,9 +118,8 @@ async function run(type) {
     }
     if (type === 'CHECK_AND_SYNC' && res.data?.result?.skipped) {
       const reason = res.data.result.reason;
-      if (reason === 'healthy') setMessage('Oturum sağlıklı; sync gerekmedi.', 'ok');
-      else if (reason === 'no-token') setMessage('ADMIN_TOKEN yok; Options’ı doldurun.', 'err');
-      else if (reason === 'already-running') setMessage('Sync zaten çalışıyor.', 'ok');
+      if (reason === 'no-token') setMessage('ADMIN_TOKEN yok; Options’ı doldurun.', 'err');
+      else if (reason === 'already-running' || reason === 'busy') setMessage('Sync zaten çalışıyor.', 'ok');
       else setMessage(`Atlandı: ${reason}`, 'err');
       setBusy(false);
       await refresh();
