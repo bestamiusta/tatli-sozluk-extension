@@ -65,7 +65,12 @@ async function adminFetch(settings, path, body) {
   return data;
 }
 
-async function politeEksiFetch(path) {
+/**
+ * @param {string} path
+ * @param {{ allowNotFound?: boolean }} [opts]
+ * @returns {Promise<string|null>} null when allowNotFound and HTTP 404
+ */
+async function politeEksiFetch(path, opts = {}) {
   const wait = lastRequestAt + REQUEST_DELAY_MS - Date.now();
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
   lastRequestAt = Date.now();
@@ -79,8 +84,19 @@ async function politeEksiFetch(path) {
     },
   });
   const html = await res.text();
+
+  // Past-last-page requests often 404; treat as end of pagination, not a hard failure.
+  if (res.status === 404) {
+    if (opts.allowNotFound) return null;
+    throw new Error(`Başlık bulunamadı (HTTP 404): ${path}`);
+  }
+
   if (!res.ok || /lütfen bekleyiniz/i.test(html.slice(0, 2000))) {
-    throw new Error(`eksisozluk.com erişimi reddetti (HTTP ${res.status}) — siteyi açıp challenge’ı geçin, sonra tekrar deneyin`);
+    const hint =
+      res.status === 403 || /lütfen bekleyiniz/i.test(html.slice(0, 2000))
+        ? ' — siteyi açıp challenge’ı geçin, sonra tekrar deneyin'
+        : '';
+    throw new Error(`eksisozluk.com erişimi reddetti (HTTP ${res.status})${hint}`);
   }
   return html;
 }
@@ -155,11 +171,13 @@ function parseEntriesFromHtml(html) {
 }
 
 async function fetchTopicAllPages(slug, agendaEntryCount) {
-  const first = await politeEksiFetch(`/${slug}`);
+  const first = await politeEksiFetch(`/${encodeURI(slug)}`);
+  const hasPagerAttr = /data-pagecount=["']?\d+/i.test(first) || /data-page-count=["']?\d+/i.test(first);
   const fromPager = parsePageCount(first);
   const fromAgenda =
     Number.isFinite(agendaEntryCount) && agendaEntryCount > 0 ? Math.ceil(agendaEntryCount / ENTRIES_PER_PAGE) : 1;
-  let targetPages = Math.min(Math.max(fromPager, fromAgenda, 1), MAX_PAGES_PER_TOPIC);
+  // Prefer real pager when present; agenda count often overshoots and causes 404 on late pages.
+  let targetPages = Math.min(hasPagerAttr ? fromPager : Math.max(fromPager, fromAgenda, 1), MAX_PAGES_PER_TOPIC);
 
   const entries = [];
   const seen = new Set();
@@ -173,14 +191,19 @@ async function fetchTopicAllPages(slug, agendaEntryCount) {
   add(parseEntriesFromHtml(first));
 
   for (let p = 2; p <= targetPages; p++) {
-    const html = await politeEksiFetch(`/${slug}?p=${p}`);
+    const html = await politeEksiFetch(`/${encodeURI(slug)}?p=${p}`, { allowNotFound: true });
+    if (html == null) {
+      targetPages = p - 1;
+      break;
+    }
     const pageEntries = parseEntriesFromHtml(html);
     if (!pageEntries.length) {
       targetPages = p - 1;
       break;
     }
     add(pageEntries);
-    if (p === targetPages && pageEntries.length >= ENTRIES_PER_PAGE && targetPages < MAX_PAGES_PER_TOPIC) {
+    // Only extend when we did not trust a pager attribute and the last page was full
+    if (!hasPagerAttr && p === targetPages && pageEntries.length >= ENTRIES_PER_PAGE && targetPages < MAX_PAGES_PER_TOPIC) {
       targetPages = Math.min(targetPages + 1, MAX_PAGES_PER_TOPIC);
     }
   }
@@ -207,6 +230,7 @@ async function runSyncJob() {
     await setProgress({ phase: 'agenda', message: 'Gündem sıralaması kaydediliyor…', topic: 0, total: topics.length });
     await adminFetch(settings, '/api/agenda', { topics });
 
+    const skipped = [];
     for (let i = 0; i < topics.length; i++) {
       const t = topics[i];
       const pagesHint = t.entryCount ? Math.ceil(t.entryCount / ENTRIES_PER_PAGE) : '?';
@@ -217,25 +241,36 @@ async function runSyncJob() {
         total: topics.length,
         slug: t.slug,
       });
-      const { entries, pageCount } = await fetchTopicAllPages(t.slug, t.entryCount);
-      await adminFetch(settings, '/api/ingest-topic', {
-        ...t,
-        entries,
-        pageCount,
-        inAgenda: true,
-      });
-      totalEntries += entries.length;
-      totalPages += pageCount;
+      try {
+        const { entries, pageCount } = await fetchTopicAllPages(t.slug, t.entryCount);
+        await adminFetch(settings, '/api/ingest-topic', {
+          ...t,
+          entries,
+          pageCount,
+          inAgenda: true,
+        });
+        totalEntries += entries.length;
+        totalPages += pageCount;
+      } catch (topicErr) {
+        // Don't abort the whole sync for one bad/missing topic
+        skipped.push(`${t.slug}: ${topicErr.message}`);
+        console.warn('[tatli] topic skip', t.slug, topicErr.message);
+      }
     }
 
+    const skipNote = skipped.length ? ` (${skipped.length} başlık atlandı)` : '';
     await setProgress({
       phase: 'done',
-      message: `Tamam: ${totalEntries} entry / ${totalPages} sayfa`,
+      message: `Tamam: ${totalEntries} entry / ${totalPages} sayfa${skipNote}`,
       topic: topics.length,
       total: topics.length,
+      skipped,
     });
-    await setLastSync({ ok: true, error: null });
-    return { ok: true, totalEntries, totalPages, topicCount: topics.length };
+    await setLastSync({
+      ok: true,
+      error: skipped.length ? `Kısmi: ${skipped.slice(0, 2).join(' | ')}` : null,
+    });
+    return { ok: true, totalEntries, totalPages, topicCount: topics.length, skipped };
   } catch (e) {
     await setLastSync({ ok: false, error: e.message });
     await setProgress({ phase: 'error', message: e.message, topic: 0, total: 0 });
