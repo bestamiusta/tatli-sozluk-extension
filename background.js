@@ -5,6 +5,9 @@ const EKSI = 'https://eksisozluk.com';
 const REQUEST_DELAY_MS = 650;
 const TOPIC_LIMIT = 10;
 const MAX_PAGES_PER_TOPIC = 100;
+/** Cap şükela crawl — evergreen topics can report 20k+ nice pages. */
+const MAX_NICE_PAGES = 25;
+const MAX_DAILY_NICE_PAGES = 10;
 const ENTRIES_PER_PAGE = 10;
 
 let lastRequestAt = 0;
@@ -246,10 +249,11 @@ function parseEntriesFromHtml(html) {
 }
 
 /**
- * Paginate a topic mode.
- * @param {'nice'|'dailynice'|null} mode  nice = şukela (fav/oy); null = kronolojik
+ * Paginate a topic mode. Order of returned entries = Ekşi page order (şükela score).
+ * @param {'nice'|'dailynice'|null} mode
+ * @param {number} maxPages
  */
-async function fetchTopicModePages(slug, mode, agendaEntryCount) {
+async function fetchTopicModePages(slug, mode, agendaEntryCount, maxPages = MAX_PAGES_PER_TOPIC) {
   const q = mode ? `?a=${mode}` : '';
   const first = await politeEksiFetch(`/${encodeURI(slug)}${q}`);
   const hasPagerAttr = /data-pagecount=["']?\d+/i.test(first) || /data-page-count=["']?\d+/i.test(first);
@@ -258,8 +262,8 @@ async function fetchTopicModePages(slug, mode, agendaEntryCount) {
     !mode && Number.isFinite(agendaEntryCount) && agendaEntryCount > 0
       ? Math.ceil(agendaEntryCount / ENTRIES_PER_PAGE)
       : 1;
-  // Prefer real pager; agenda count often overshoots chronological pages.
-  let targetPages = Math.min(hasPagerAttr ? fromPager : Math.max(fromPager, fromAgenda, 1), MAX_PAGES_PER_TOPIC);
+  // Prefer real pager; never trust huge nice pagecounts without a hard cap.
+  let targetPages = Math.min(hasPagerAttr ? fromPager : Math.max(fromPager, fromAgenda, 1), maxPages);
 
   const entries = [];
   const seen = new Set();
@@ -273,8 +277,7 @@ async function fetchTopicModePages(slug, mode, agendaEntryCount) {
   add(parseEntriesFromHtml(first));
 
   for (let p = 2; p <= targetPages; p++) {
-    const sep = mode ? `&p=${p}` : `?p=${p}`;
-    const path = mode ? `/${encodeURI(slug)}?a=${mode}${sep}` : `/${encodeURI(slug)}${sep}`;
+    const path = mode ? `/${encodeURI(slug)}?a=${mode}&p=${p}` : `/${encodeURI(slug)}?p=${p}`;
     const html = await politeEksiFetch(path, { allowNotFound: true });
     if (html == null) {
       targetPages = p - 1;
@@ -286,54 +289,76 @@ async function fetchTopicModePages(slug, mode, agendaEntryCount) {
       break;
     }
     add(pageEntries);
-    if (!hasPagerAttr && p === targetPages && pageEntries.length >= ENTRIES_PER_PAGE && targetPages < MAX_PAGES_PER_TOPIC) {
-      targetPages = Math.min(targetPages + 1, MAX_PAGES_PER_TOPIC);
+    if (!hasPagerAttr && p === targetPages && pageEntries.length >= ENTRIES_PER_PAGE && targetPages < maxPages) {
+      targetPages = Math.min(targetPages + 1, maxPages);
     }
   }
 
-  return { entries, pageCount: Math.max(1, targetPages), seen };
+  return { entries, pageCount: Math.max(1, targetPages) };
 }
 
-/** Şukela (a=nice) + günlük şukela; boşsa kronolojik yedek. Sıra favori/oy. */
+/**
+ * Ekşi şükela: server-side vote score (≠ favori).
+ * Preserve ?a=nice / ?a=dailynice order via niceRank / dailyNiceRank.
+ */
 async function fetchTopicAllPages(slug, agendaEntryCount) {
   const byId = new Map();
   let pageCount = 1;
 
-  const merge = (list, pages) => {
-    pageCount = Math.max(pageCount, pages || 1);
-    for (const e of list) {
-      if (!e?.entryId) continue;
-      const prev = byId.get(e.entryId);
-      if (!prev || (e.favCount || 0) >= (prev.favCount || 0)) byId.set(e.entryId, e);
-    }
+  const upsert = (e, patch) => {
+    if (!e?.entryId) return;
+    const prev = byId.get(e.entryId) || {
+      entryId: e.entryId,
+      author: e.author,
+      favCount: e.favCount,
+      content: e.content,
+      date: e.date,
+      niceRank: null,
+      dailyNiceRank: null,
+    };
+    byId.set(e.entryId, {
+      ...prev,
+      author: e.author || prev.author,
+      favCount: Math.max(prev.favCount || 0, e.favCount || 0),
+      content: e.content || prev.content,
+      date: e.date || prev.date,
+      ...patch,
+    });
   };
 
-  // 1) Şukela — Ekşi popülerlik (favori/oy)
+  // 1) Şükela tümü — Ekşi'nin kendi sırası
   try {
-    const nice = await fetchTopicModePages(slug, 'nice', agendaEntryCount);
-    merge(nice.entries, nice.pageCount);
+    const nice = await fetchTopicModePages(slug, 'nice', agendaEntryCount, MAX_NICE_PAGES);
+    pageCount = Math.max(pageCount, nice.pageCount);
+    nice.entries.forEach((e, i) => upsert(e, { niceRank: i + 1 }));
   } catch (err) {
     console.warn('[tatli] nice fetch failed', slug, err.message);
   }
 
-  // 2) Günlük şukela — “son 24 saat” için
+  // 2) Şükela son 24 saat
   try {
-    const daily = await fetchTopicModePages(slug, 'dailynice', agendaEntryCount);
-    merge(daily.entries, daily.pageCount);
+    const daily = await fetchTopicModePages(slug, 'dailynice', agendaEntryCount, MAX_DAILY_NICE_PAGES);
+    pageCount = Math.max(pageCount, daily.pageCount);
+    daily.entries.forEach((e, i) => upsert(e, { dailyNiceRank: i + 1 }));
   } catch (err) {
     console.warn('[tatli] dailynice fetch failed', slug, err.message);
   }
 
-  // 3) Yedek: şukela boşsa kronolojik
-  if (!byId.size) {
-    const chrono = await fetchTopicModePages(slug, null, agendaEntryCount);
-    merge(chrono.entries, chrono.pageCount);
+  // 3) Yedek: hiç şükela yoksa kronolojik (rank yok)
+  if (![...byId.values()].some((e) => e.niceRank != null || e.dailyNiceRank != null)) {
+    const chrono = await fetchTopicModePages(slug, null, agendaEntryCount, MAX_PAGES_PER_TOPIC);
+    pageCount = Math.max(pageCount, chrono.pageCount);
+    chrono.entries.forEach((e) => upsert(e, {}));
   }
 
+  const rankOrInf = (n) => (n == null || n <= 0 ? Number.POSITIVE_INFINITY : n);
   const entries = [...byId.values()].sort(
-    (a, b) => (b.favCount || 0) - (a.favCount || 0) || String(b.entryId).localeCompare(String(a.entryId))
+    (a, b) =>
+      rankOrInf(a.niceRank) - rankOrInf(b.niceRank) ||
+      rankOrInf(a.dailyNiceRank) - rankOrInf(b.dailyNiceRank) ||
+      String(b.entryId).localeCompare(String(a.entryId))
   );
-  if (!entries.length) throw new Error('Entry okunamadı (şukela/kronolojik boş)');
+  if (!entries.length) throw new Error('Entry okunamadı (şükela/kronolojik boş)');
   return { entries, pageCount };
 }
 
