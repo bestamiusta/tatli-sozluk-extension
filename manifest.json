@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Tatlı Sözlük Cookie Sync",
-  "version": "1.0.0",
-  "description": "Ekşi Sözlük oturum cookie’sini Tatlı Sözlük backend’ine senkronize eder.",
+  "version": "1.1.0",
+  "description": "Ekşi gündemini tarayıcınızdan çekip Tatlı Sözlük backend’ine gönderir.",
   "permissions": ["cookies", "storage", "alarms"],
   "host_permissions": [
     "https://eksisozluk.com/*",

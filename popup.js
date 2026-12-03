@@ -88,7 +88,7 @@ async function run(type, busyLabel) {
     } else if (res.data?.result?.warning) {
       setMessage(`Cookie gönderildi ama refresh: ${res.data.result.warning}`, 'err');
     } else {
-      setMessage(type === 'SYNC' ? 'Cookie senkronize edildi.' : 'Kontrol tamam; gerekirse sync yapıldı.', 'ok');
+      setMessage(type === 'SYNC' ? 'Gündem tarayıcıdan çekilip kaydedildi.' : 'Kontrol tamam; gerekirse sync yapıldı.', 'ok');
     }
   } finally {
     syncBtn.textContent = prev;
