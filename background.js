@@ -2,9 +2,11 @@ const DEFAULT_API = 'https://tatli-sozluk-backend-production.up.railway.app';
 const ALARM_NAME = 'tatli-session';
 const ALARM_MINUTES = 30;
 const EKSI = 'https://eksisozluk.com';
-const REQUEST_DELAY_MS = 900;
+const REQUEST_DELAY_MS = 800;
 const TOPIC_LIMIT = 10;
-const MAX_PAGES_PER_TOPIC = 30;
+const MAX_PAGES_PER_TOPIC = 100;
+// şukela (tümü). dailynice = son ~24 saat site algoritması.
+const SUKELA_MODE = 'nice';
 
 let lastRequestAt = 0;
 
@@ -81,34 +83,102 @@ function extractTopicSlugs(agendaHtml, limit) {
 }
 
 function parsePageCount(html) {
+  const attr = html.match(/data-pagecount=["']?(\d+)/i) || html.match(/data-page-count=["']?(\d+)/i);
+  if (attr) return Math.min(Math.max(1, parseInt(attr[1], 10)), MAX_PAGES_PER_TOPIC);
+
   let max = 1;
   for (const m of html.matchAll(/[?&]p=(\d+)/g)) {
     max = Math.max(max, parseInt(m[1], 10));
   }
-  const pager = html.match(/class="[^"]*pager[^"]*"[\s\S]{0,4000}/i);
+  const pager = html.match(/class="[^"]*pager[^"]*"[\s\S]{0,8000}/i);
   if (pager) {
-    for (const m of pager[0].matchAll(/>\s*(\d{1,3})\s*</g)) {
+    for (const m of pager[0].matchAll(/>\s*(\d{1,4})\s*</g)) {
       max = Math.max(max, parseInt(m[1], 10));
     }
   }
   return Math.min(Math.max(1, max), MAX_PAGES_PER_TOPIC);
 }
 
-/** Keep only the entry list to shrink ingest payload. */
-function extractEntryListHtml(html) {
-  const m = html.match(/<ul[^>]*id=["']entry-item-list["'][^>]*>[\s\S]*?<\/ul>/i);
-  return m ? m[0] : html;
+function stripTags(s) {
+  return String(s || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/\s+\n/g, '\n')
+    .trim();
 }
 
-async function fetchTopicSukelaPages(slug) {
-  const first = await politeEksiFetch(`/${slug}?a=popular`);
-  const pageCount = parsePageCount(first);
-  const htmls = [extractEntryListHtml(first)];
-  for (let p = 2; p <= pageCount; p++) {
-    const html = await politeEksiFetch(`/${slug}?a=popular&p=${p}`);
-    htmls.push(extractEntryListHtml(html));
+function parseEntriesFromHtml(html) {
+  const entries = [];
+  const blockMatch = html.match(/<ul[^>]*id=["']entry-item-list["'][^>]*>([\s\S]*?)<\/ul>/i);
+  const block = blockMatch ? blockMatch[1] : html;
+  for (const m of block.matchAll(/<li\b([^>]*)>([\s\S]*?)<\/li>/gi)) {
+    const attrs = m[1];
+    const inner = m[2];
+    const id = (attrs.match(/data-id=["']([^"']+)["']/i) || [])[1];
+    if (!id) continue;
+    const author = (attrs.match(/data-author=["']([^"']*)["']/i) || [])[1] || '';
+    const favCount = parseInt((attrs.match(/data-favorite-count=["']([^"']*)["']/i) || [])[1], 10) || 0;
+    const contentHtml = (inner.match(/class=["'][^"']*content[^"']*["'][^>]*>([\s\S]*?)<\/div>/i) || [])[1] || '';
+    const date = stripTags((inner.match(/class=["'][^"']*entry-date[^"']*["'][^>]*>([\s\S]*?)<\//i) || [])[1] || '');
+    entries.push({
+      entryId: id,
+      author,
+      favCount,
+      content: stripTags(contentHtml),
+      date,
+    });
   }
-  return { slug, htmls, pageCount };
+  return entries;
+}
+
+async function fetchModePages(slug, mode) {
+  const path = `/${slug}?a=${mode}`;
+  const first = await politeEksiFetch(path);
+  let pageCount = parsePageCount(first);
+  const entries = parseEntriesFromHtml(first);
+  const seen = new Set(entries.map((e) => e.entryId));
+
+  // If pager missing, probe forward until an empty page
+  const knownCount = pageCount > 1;
+  const limit = knownCount ? pageCount : MAX_PAGES_PER_TOPIC;
+
+  for (let p = 2; p <= limit; p++) {
+    const html = await politeEksiFetch(`/${slug}?a=${mode}&p=${p}`);
+    const pageEntries = parseEntriesFromHtml(html);
+    if (!pageEntries.length) {
+      pageCount = p - 1;
+      break;
+    }
+    for (const e of pageEntries) {
+      if (seen.has(e.entryId)) continue;
+      seen.add(e.entryId);
+      entries.push(e);
+    }
+    if (!knownCount && pageEntries.length < 3) {
+      // likely last page
+      pageCount = p;
+      break;
+    }
+    pageCount = Math.max(pageCount, p);
+  }
+
+  return { entries, pageCount: Math.max(1, pageCount) };
+}
+
+async function fetchTopicSukela(slug) {
+  // Full şukela archive for the topic
+  const nice = await fetchModePages(slug, SUKELA_MODE);
+  return {
+    slug,
+    entries: nice.entries,
+    pageCount: nice.pageCount,
+    mode: SUKELA_MODE,
+  };
 }
 
 async function fetchAgendaPages() {
@@ -118,7 +188,7 @@ async function fetchAgendaPages() {
 
   const topicPages = [];
   for (const slug of slugs) {
-    topicPages.push(await fetchTopicSukelaPages(slug));
+    topicPages.push(await fetchTopicSukela(slug));
   }
   return { agendaHtml, topicPages };
 }
