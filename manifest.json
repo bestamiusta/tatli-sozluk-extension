@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tatlı Sözlük Cookie Sync",
-  "version": "1.5.2",
+  "version": "1.6.0",
   "description": "Ekşi başlıklarının tüm sayfalarını konu konu senkronize eder.",
   "permissions": ["cookies", "storage", "alarms"],
   "host_permissions": [

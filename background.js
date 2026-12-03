@@ -174,6 +174,53 @@ function stripTags(s) {
   );
 }
 
+/** Keep br/links/emphasis from Ekşi .content HTML. */
+function sanitizeContentHtml(html) {
+  let s = String(html || '');
+  if (!s.trim()) return '';
+  s = s.replace(/<script[\s\S]*?<\/script>/gi, '');
+  s = s.replace(/<style[\s\S]*?<\/style>/gi, '');
+  s = s.replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  s = s.replace(/<\/?(div|p|span)[^>]*>/gi, (m) => (/^<\//.test(m) ? '<br>' : ''));
+  s = s.replace(/<br\s*\/?>/gi, '<br>');
+
+  const links = [];
+  s = s.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (_, attrs, text) => {
+    let href = ((attrs.match(/href\s*=\s*["']([^"']*)["']/i) || [])[1] || '').trim();
+    href = decodeHtmlEntities(href);
+    if (href.startsWith('//')) href = `https:${href}`;
+    if (href.startsWith('/')) href = `https://eksisozluk.com${href}`;
+    if (!/^https?:\/\//i.test(href)) return stripTags(text);
+    try {
+      const u = new URL(href);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return stripTags(text);
+      href = u.toString();
+    } catch {
+      return stripTags(text);
+    }
+    const label = stripTags(text) || href;
+    const idx = links.length;
+    links.push(
+      `<a href="${href.replace(/"/g, '&quot;')}" target="_blank" rel="noopener noreferrer nofollow">${label
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')}</a>`
+    );
+    return `\0LINK${idx}\0`;
+  });
+
+  s = s.replace(/<\/?(b|strong|i|em|u)\b[^>]*>/gi, (m) => {
+    const name = (m.match(/\/?(b|strong|i|em|u)/i) || [])[1]?.toLowerCase();
+    if (!name) return '';
+    return m.startsWith('</') ? `</${name}>` : `<${name}>`;
+  });
+  s = s.replace(/<(?!\/?(?:br|b|strong|i|em|u)\b)[^>]+>/gi, '');
+  s = s.replace(/\0LINK(\d+)\0/g, (_, i) => links[Number(i)] || '');
+  s = s.replace(/(?:<br>\s*){3,}/gi, '<br><br>');
+  s = s.replace(/^(?:<br>)+|(?:<br>)+$/gi, '');
+  return s.trim();
+}
+
 function parseEntriesFromHtml(html) {
   const entries = [];
   const blockMatch = html.match(/<ul[^>]*id=["']entry-item-list["'][^>]*>([\s\S]*?)<\/ul>/i);
@@ -187,7 +234,13 @@ function parseEntriesFromHtml(html) {
     const favCount = parseInt((attrs.match(/data-favorite-count=["']([^"']*)["']/i) || [])[1], 10) || 0;
     const contentHtml = (inner.match(/class=["'][^"']*content[^"']*["'][^>]*>([\s\S]*?)<\/div>/i) || [])[1] || '';
     const date = stripTags((inner.match(/class=["'][^"']*entry-date[^"']*["'][^>]*>([\s\S]*?)<\//i) || [])[1] || '');
-    entries.push({ entryId: id, author, favCount, content: stripTags(contentHtml), date });
+    entries.push({
+      entryId: id,
+      author: stripTags(author),
+      favCount,
+      content: sanitizeContentHtml(contentHtml),
+      date,
+    });
   }
   return entries;
 }
