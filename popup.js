@@ -33,7 +33,7 @@ function setMessage(text, kind) {
 }
 
 function renderState(state) {
-  const { settings, status, statusError, cookieCount } = state;
+  const { settings, status, statusError, cookieCount, syncRunning, syncProgress } = state;
   $('configWarn').classList.toggle('hidden', settings.hasToken);
   $('cookieCount').textContent = `${cookieCount} adet`;
 
@@ -46,9 +46,7 @@ function renderState(state) {
   } else if (status.sessionHealthy) {
     $('sessionState').textContent = 'Sağlıklı';
   } else {
-    $('sessionState').textContent = status.lastError
-      ? `Yenilenmeli (${status.lastError})`
-      : 'Yenilenmeli';
+    $('sessionState').textContent = status.lastError ? `Yenilenmeli (${status.lastError})` : 'Yenilenmeli';
   }
 
   if (settings.lastSyncAt == null) {
@@ -57,60 +55,93 @@ function renderState(state) {
     const mark = settings.lastSyncOk ? 'OK' : 'Hata';
     $('lastSync').textContent = `${mark} · ${fmtTime(settings.lastSyncAt)}`;
   }
+
+  if (settings.lastSyncOk === false && settings.lastSyncError) {
+    setMessage(settings.lastSyncError, 'err');
+  }
+
+  if (syncRunning || (syncProgress && syncProgress.phase && syncProgress.phase !== 'done' && syncProgress.phase !== 'error')) {
+    const msg = syncProgress?.message || 'Senkronizasyon sürüyor…';
+    setMessage(msg, 'ok');
+    $('syncBtn').disabled = true;
+    $('syncBtn').textContent = 'Çalışıyor…';
+  }
 }
+
+let pollTimer = null;
 
 async function refresh() {
   const res = await send('GET_STATE');
   if (!res?.ok) {
     setMessage(res?.error || 'Durum alınamadı', 'err');
-    return;
+    return null;
   }
   renderState(res.data);
+  return res.data;
 }
 
-async function run(type, busyLabel) {
+async function pollUntilDone() {
+  clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    const state = await refresh();
+    if (!state) return;
+    const phase = state.syncProgress?.phase;
+    const running = state.syncRunning;
+    if (!running && (phase === 'done' || phase === 'error' || !phase)) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+      $('syncBtn').disabled = false;
+      $('syncBtn').textContent = 'Gündemi senkronize et';
+      $('checkBtn').disabled = false;
+      if (phase === 'done') {
+        setMessage(state.syncProgress.message || 'Tamamlandı.', 'ok');
+      } else if (state.settings.lastSyncOk === false && state.settings.lastSyncError) {
+        setMessage(state.settings.lastSyncError, 'err');
+      }
+    }
+  }, 1500);
+}
+
+async function run(type) {
   const syncBtn = $('syncBtn');
   const checkBtn = $('checkBtn');
   syncBtn.disabled = true;
   checkBtn.disabled = true;
-  const prev = syncBtn.textContent;
-  if (type === 'SYNC') syncBtn.textContent = busyLabel;
-  setMessage('');
+  setMessage('Başlatılıyor… Popup’u açık tutmanız iyi olur.', 'ok');
   try {
     const res = await send(type);
     if (!res?.ok) {
       setMessage(res?.error || 'İşlem başarısız', 'err');
-    } else if (type === 'CHECK_AND_SYNC' && res.data?.result?.skipped) {
+      syncBtn.disabled = false;
+      checkBtn.disabled = false;
+      return;
+    }
+    if (type === 'CHECK_AND_SYNC' && res.data?.result?.skipped) {
       const reason = res.data.result.reason;
       if (reason === 'healthy') setMessage('Oturum sağlıklı; sync gerekmedi.', 'ok');
       else if (reason === 'no-token') setMessage('ADMIN_TOKEN yok; Options’ı doldurun.', 'err');
       else setMessage(`Atlandı: ${reason}`, 'err');
-    } else if (res.data?.result?.warning) {
-      setMessage(`Kayıt uyarısı: ${res.data.result.warning}`, 'err');
-    } else {
-      const r = res.data?.result || {};
-      const stats =
-        r.totalEntries != null
-          ? ` ${r.totalEntries} entry / ${r.totalPages || '?'} sayfa.`
-          : '';
-      setMessage(
-        type === 'SYNC' ? `Gündem kaydedildi.${stats}` : `Kontrol tamam.${stats}`,
-        'ok'
-      );
+      syncBtn.disabled = false;
+      checkBtn.disabled = false;
+      await refresh();
+      return;
     }
-  } finally {
-    syncBtn.textContent = prev;
+    // Background sync started — poll progress
+    await pollUntilDone();
+  } catch (e) {
+    setMessage(e.message || 'Bilinmeyen hata', 'err');
     syncBtn.disabled = false;
     checkBtn.disabled = false;
-    await refresh();
   }
 }
 
-$('syncBtn').addEventListener('click', () => run('SYNC', 'Gönderiliyor…'));
-$('checkBtn').addEventListener('click', () => run('CHECK_AND_SYNC', 'Kontrol…'));
+$('syncBtn').addEventListener('click', () => run('SYNC'));
+$('checkBtn').addEventListener('click', () => run('CHECK_AND_SYNC'));
 $('openOptions').addEventListener('click', (e) => {
   e.preventDefault();
   chrome.runtime.openOptionsPage();
 });
 
-refresh();
+refresh().then((state) => {
+  if (state?.syncRunning) pollUntilDone();
+});
