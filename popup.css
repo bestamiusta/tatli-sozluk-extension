@@ -117,6 +117,12 @@ button.secondary {
   display: none;
 }
 
+.hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
 footer {
   margin-top: 12px;
 }

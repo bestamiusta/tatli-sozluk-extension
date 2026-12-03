@@ -2,8 +2,9 @@ const DEFAULT_API = 'https://tatli-sozluk-backend-production.up.railway.app';
 const ALARM_NAME = 'tatli-session';
 const ALARM_MINUTES = 30;
 const EKSI = 'https://eksisozluk.com';
-const REQUEST_DELAY_MS = 1200;
+const REQUEST_DELAY_MS = 900;
 const TOPIC_LIMIT = 10;
+const MAX_PAGES_PER_TOPIC = 30;
 
 let lastRequestAt = 0;
 
@@ -71,13 +72,43 @@ function extractTopicSlugs(agendaHtml, limit) {
   for (const m of block.matchAll(/href="\/([^"?]+)(?:\?[^"]*)?"/gi)) {
     const slug = m[1];
     if (!slug || seen.has(slug)) continue;
-    // skip non-topic paths
     if (slug.startsWith('basliklar/') || slug.startsWith('entry/') || slug.includes('/')) continue;
     seen.add(slug);
     slugs.push(slug);
     if (slugs.length >= limit) break;
   }
   return slugs;
+}
+
+function parsePageCount(html) {
+  let max = 1;
+  for (const m of html.matchAll(/[?&]p=(\d+)/g)) {
+    max = Math.max(max, parseInt(m[1], 10));
+  }
+  const pager = html.match(/class="[^"]*pager[^"]*"[\s\S]{0,4000}/i);
+  if (pager) {
+    for (const m of pager[0].matchAll(/>\s*(\d{1,3})\s*</g)) {
+      max = Math.max(max, parseInt(m[1], 10));
+    }
+  }
+  return Math.min(Math.max(1, max), MAX_PAGES_PER_TOPIC);
+}
+
+/** Keep only the entry list to shrink ingest payload. */
+function extractEntryListHtml(html) {
+  const m = html.match(/<ul[^>]*id=["']entry-item-list["'][^>]*>[\s\S]*?<\/ul>/i);
+  return m ? m[0] : html;
+}
+
+async function fetchTopicSukelaPages(slug) {
+  const first = await politeEksiFetch(`/${slug}?a=popular`);
+  const pageCount = parsePageCount(first);
+  const htmls = [extractEntryListHtml(first)];
+  for (let p = 2; p <= pageCount; p++) {
+    const html = await politeEksiFetch(`/${slug}?a=popular&p=${p}`);
+    htmls.push(extractEntryListHtml(html));
+  }
+  return { slug, htmls, pageCount };
 }
 
 async function fetchAgendaPages() {
@@ -87,8 +118,7 @@ async function fetchAgendaPages() {
 
   const topicPages = [];
   for (const slug of slugs) {
-    const html = await politeEksiFetch(`/${slug}?a=popular`);
-    topicPages.push({ slug, html });
+    topicPages.push(await fetchTopicSukelaPages(slug));
   }
   return { agendaHtml, topicPages };
 }
@@ -107,7 +137,6 @@ async function syncSession() {
     throw new Error(err);
   }
 
-  // Fetch from the browser (your IP + real cookies). Server-side cookie replay gets 403.
   let pages;
   try {
     pages = await fetchAgendaPages();
