@@ -32,6 +32,13 @@ function setMessage(text, kind) {
   el.textContent = text;
 }
 
+function setBusy(running) {
+  $('syncBtn').disabled = running;
+  $('checkBtn').disabled = running;
+  $('resetBtn').disabled = running;
+  $('syncBtn').textContent = running ? 'Çalışıyor…' : 'Gündemi senkronize et';
+}
+
 function renderState(state) {
   const { settings, status, statusError, cookieCount, syncRunning, syncProgress } = state;
   $('configWarn').classList.toggle('hidden', settings.hasToken);
@@ -56,15 +63,21 @@ function renderState(state) {
     $('lastSync').textContent = `${mark} · ${fmtTime(settings.lastSyncAt)}`;
   }
 
-  if (settings.lastSyncOk === false && settings.lastSyncError) {
-    setMessage(settings.lastSyncError, 'err');
+  // Only trust in-memory syncRunning — storage phase alone can be stale after SW restart.
+  if (syncRunning) {
+    setMessage(syncProgress?.message || 'Senkronizasyon sürüyor…', 'ok');
+    setBusy(true);
+    return;
   }
 
-  if (syncRunning || (syncProgress && syncProgress.phase && syncProgress.phase !== 'done' && syncProgress.phase !== 'error')) {
-    const msg = syncProgress?.message || 'Senkronizasyon sürüyor…';
-    setMessage(msg, 'ok');
-    $('syncBtn').disabled = true;
-    $('syncBtn').textContent = 'Çalışıyor…';
+  setBusy(false);
+
+  if (syncProgress?.phase === 'done') {
+    setMessage(syncProgress.message || 'Tamamlandı.', 'ok');
+  } else if (syncProgress?.phase === 'error' || (settings.lastSyncOk === false && settings.lastSyncError)) {
+    setMessage(syncProgress?.message || settings.lastSyncError || 'Hata', 'err');
+  } else {
+    setMessage('', null);
   }
 }
 
@@ -85,58 +98,55 @@ async function pollUntilDone() {
   pollTimer = setInterval(async () => {
     const state = await refresh();
     if (!state) return;
-    const phase = state.syncProgress?.phase;
-    const running = state.syncRunning;
-    if (!running && (phase === 'done' || phase === 'error' || !phase)) {
+    if (!state.syncRunning) {
       clearInterval(pollTimer);
       pollTimer = null;
-      $('syncBtn').disabled = false;
-      $('syncBtn').textContent = 'Gündemi senkronize et';
-      $('checkBtn').disabled = false;
-      if (phase === 'done') {
-        setMessage(state.syncProgress.message || 'Tamamlandı.', 'ok');
-      } else if (state.settings.lastSyncOk === false && state.settings.lastSyncError) {
-        setMessage(state.settings.lastSyncError, 'err');
-      }
     }
   }, 1500);
 }
 
 async function run(type) {
-  const syncBtn = $('syncBtn');
-  const checkBtn = $('checkBtn');
-  syncBtn.disabled = true;
-  checkBtn.disabled = true;
-  setMessage('Başlatılıyor… Popup’u açık tutmanız iyi olur.', 'ok');
+  setBusy(true);
+  setMessage('Başlatılıyor…', 'ok');
   try {
     const res = await send(type);
     if (!res?.ok) {
       setMessage(res?.error || 'İşlem başarısız', 'err');
-      syncBtn.disabled = false;
-      checkBtn.disabled = false;
+      setBusy(false);
       return;
     }
     if (type === 'CHECK_AND_SYNC' && res.data?.result?.skipped) {
       const reason = res.data.result.reason;
       if (reason === 'healthy') setMessage('Oturum sağlıklı; sync gerekmedi.', 'ok');
       else if (reason === 'no-token') setMessage('ADMIN_TOKEN yok; Options’ı doldurun.', 'err');
+      else if (reason === 'already-running') setMessage('Sync zaten çalışıyor.', 'ok');
       else setMessage(`Atlandı: ${reason}`, 'err');
-      syncBtn.disabled = false;
-      checkBtn.disabled = false;
+      setBusy(false);
       await refresh();
       return;
     }
-    // Background sync started — poll progress
+    if (res.data?.result?.started === false && res.data?.result?.reason === 'already-running') {
+      setMessage('Sync zaten çalışıyor.', 'ok');
+    }
     await pollUntilDone();
   } catch (e) {
     setMessage(e.message || 'Bilinmeyen hata', 'err');
-    syncBtn.disabled = false;
-    checkBtn.disabled = false;
+    setBusy(false);
   }
 }
 
 $('syncBtn').addEventListener('click', () => run('SYNC'));
 $('checkBtn').addEventListener('click', () => run('CHECK_AND_SYNC'));
+$('resetBtn').addEventListener('click', async () => {
+  const res = await send('RESET_SYNC');
+  if (!res?.ok) {
+    setMessage(res?.error || 'Sıfırlanamadı', 'err');
+    return;
+  }
+  setMessage('Takılı sync sıfırlandı. Yeniden senkronize edebilirsiniz.', 'ok');
+  setBusy(false);
+  await refresh();
+});
 $('openOptions').addEventListener('click', (e) => {
   e.preventDefault();
   chrome.runtime.openOptionsPage();

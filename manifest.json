@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Tatlı Sözlük Cookie Sync",
-  "version": "1.8.1",
-  "description": "Şükela + kronolojik (tarih sırası) entry sync.",
+  "version": "1.8.2",
+  "description": "Şükela + kronolojik sync; takılı progress otomatik temizlenir.",
   "permissions": ["cookies", "storage", "alarms"],
   "host_permissions": [
     "https://eksisozluk.com/*",

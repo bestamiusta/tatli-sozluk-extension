@@ -42,7 +42,52 @@ async function setLastSync({ ok, error }) {
 }
 
 async function setProgress(progress) {
-  await chrome.storage.local.set({ syncProgress: progress });
+  const payload = progress
+    ? { ...progress, updatedAt: new Date().toISOString() }
+    : null;
+  await chrome.storage.local.set({ syncProgress: payload });
+}
+
+const ACTIVE_PHASES = new Set(['gundem', 'agenda', 'topic']);
+
+/** MV3 SW restart mid-sync leaves phase=topic in storage while syncRunning is false. */
+async function resolveProgress() {
+  const { syncProgress } = await chrome.storage.local.get({ syncProgress: null });
+  if (syncRunning) return syncProgress;
+  if (!syncProgress?.phase || !ACTIVE_PHASES.has(syncProgress.phase)) return syncProgress;
+
+  const stuckMsg = syncProgress.message
+    ? `Önceki sync yarıda kaldı (${syncProgress.message}). Tekrar senkronize edin.`
+    : 'Önceki sync yarıda kaldı (arka plan durdu). Tekrar senkronize edin.';
+  const cleared = {
+    phase: 'error',
+    message: stuckMsg,
+    topic: syncProgress.topic || 0,
+    total: syncProgress.total || 0,
+    updatedAt: new Date().toISOString(),
+  };
+  await chrome.storage.local.set({
+    syncProgress: cleared,
+    lastSyncAt: new Date().toISOString(),
+    lastSyncOk: false,
+    lastSyncError: stuckMsg,
+  });
+  return cleared;
+}
+
+async function resetSyncState() {
+  syncRunning = false;
+  globalThis.__tatliSync = null;
+  await chrome.storage.local.set({
+    syncProgress: {
+      phase: 'error',
+      message: 'Sync sıfırlandı.',
+      topic: 0,
+      total: 0,
+      updatedAt: new Date().toISOString(),
+    },
+  });
+  return { ok: true };
 }
 
 async function cookieCount() {
@@ -494,6 +539,7 @@ async function checkAndSync() {
 }
 
 async function getState() {
+  const syncProgress = await resolveProgress();
   const settings = await getSettings();
   let status = null;
   let statusError = null;
@@ -514,15 +560,17 @@ async function getState() {
     statusError,
     cookieCount: await cookieCount(),
     syncRunning,
-    syncProgress: settings.syncProgress,
+    syncProgress,
   };
 }
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_MINUTES });
+  resolveProgress().catch(() => {});
 });
 chrome.runtime.onStartup.addListener(() => {
   chrome.alarms.create(ALARM_NAME, { periodInMinutes: ALARM_MINUTES });
+  resolveProgress().catch(() => {});
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== ALARM_NAME) return;
@@ -535,6 +583,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type === 'SYNC') return { ok: true, result: await startSync() };
     if (msg?.type === 'SYNC_WAIT') return { ok: true, result: await runSyncJob() };
     if (msg?.type === 'CHECK_AND_SYNC') return { ok: true, result: await checkAndSync() };
+    if (msg?.type === 'RESET_SYNC') return resetSyncState();
     throw new Error('Bilinmeyen mesaj');
   })()
     .then((data) => sendResponse({ ok: true, data }))
