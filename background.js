@@ -2,11 +2,10 @@ const DEFAULT_API = 'https://tatli-sozluk-backend-production.up.railway.app';
 const ALARM_NAME = 'tatli-session';
 const ALARM_MINUTES = 30;
 const EKSI = 'https://eksisozluk.com';
-const REQUEST_DELAY_MS = 800;
+const REQUEST_DELAY_MS = 700;
 const TOPIC_LIMIT = 10;
 const MAX_PAGES_PER_TOPIC = 100;
-// şukela (tümü). dailynice = son ~24 saat site algoritması.
-const SUKELA_MODE = 'nice';
+const ENTRIES_PER_PAGE = 10;
 
 let lastRequestAt = 0;
 
@@ -66,25 +65,29 @@ async function politeEksiFetch(path) {
   return html;
 }
 
-function extractTopicSlugs(agendaHtml, limit) {
+/** @returns {{ slug: string, entryCount: number|null }[]} */
+function extractTopics(agendaHtml, limit) {
   const listMatch = agendaHtml.match(/<ul[^>]*class="[^"]*topic-list[^"]*"[^>]*>([\s\S]*?)<\/ul>/i);
   const block = listMatch ? listMatch[1] : agendaHtml;
-  const slugs = [];
+  const topics = [];
   const seen = new Set();
-  for (const m of block.matchAll(/href="\/([^"?]+)(?:\?[^"]*)?"/gi)) {
-    const slug = m[1];
+  for (const m of block.matchAll(/<a\b([^>]*)href="\/([^"?]+)(?:\?[^"]*)?"([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const slug = m[2];
     if (!slug || seen.has(slug)) continue;
     if (slug.startsWith('basliklar/') || slug.startsWith('entry/') || slug.includes('/')) continue;
+    const inner = m[4];
+    const countMatch = inner.match(/<small[^>]*>\s*([\d.]+)\s*<\/small>/i);
+    const entryCount = countMatch ? parseInt(String(countMatch[1]).replace(/\D/g, ''), 10) : null;
     seen.add(slug);
-    slugs.push(slug);
-    if (slugs.length >= limit) break;
+    topics.push({ slug, entryCount: Number.isFinite(entryCount) ? entryCount : null });
+    if (topics.length >= limit) break;
   }
-  return slugs;
+  return topics;
 }
 
 function parsePageCount(html) {
   const attr = html.match(/data-pagecount=["']?(\d+)/i) || html.match(/data-page-count=["']?(\d+)/i);
-  if (attr) return Math.min(Math.max(1, parseInt(attr[1], 10)), MAX_PAGES_PER_TOPIC);
+  if (attr) return Math.max(1, parseInt(attr[1], 10));
 
   let max = 1;
   for (const m of html.matchAll(/[?&]p=(\d+)/g)) {
@@ -96,7 +99,7 @@ function parsePageCount(html) {
       max = Math.max(max, parseInt(m[1], 10));
     }
   }
-  return Math.min(Math.max(1, max), MAX_PAGES_PER_TOPIC);
+  return Math.max(1, max);
 }
 
 function stripTags(s) {
@@ -136,59 +139,63 @@ function parseEntriesFromHtml(html) {
   return entries;
 }
 
-async function fetchModePages(slug, mode) {
-  const path = `/${slug}?a=${mode}`;
-  const first = await politeEksiFetch(path);
-  let pageCount = parsePageCount(first);
-  const entries = parseEntriesFromHtml(first);
-  const seen = new Set(entries.map((e) => e.entryId));
+/**
+ * Fetch ALL chronological pages of a topic (not just a=nice first page).
+ * Page count = max(data-pagecount, ceil(agendaEntryCount/10)), then stop early on empty page.
+ */
+async function fetchTopicAllPages(slug, agendaEntryCount) {
+  const first = await politeEksiFetch(`/${slug}`);
+  const fromPager = parsePageCount(first);
+  const fromAgenda =
+    Number.isFinite(agendaEntryCount) && agendaEntryCount > 0
+      ? Math.ceil(agendaEntryCount / ENTRIES_PER_PAGE)
+      : 1;
+  let targetPages = Math.min(Math.max(fromPager, fromAgenda, 1), MAX_PAGES_PER_TOPIC);
 
-  // If pager missing, probe forward until an empty page
-  const knownCount = pageCount > 1;
-  const limit = knownCount ? pageCount : MAX_PAGES_PER_TOPIC;
-
-  for (let p = 2; p <= limit; p++) {
-    const html = await politeEksiFetch(`/${slug}?a=${mode}&p=${p}`);
-    const pageEntries = parseEntriesFromHtml(html);
-    if (!pageEntries.length) {
-      pageCount = p - 1;
-      break;
-    }
-    for (const e of pageEntries) {
-      if (seen.has(e.entryId)) continue;
+  const entries = [];
+  const seen = new Set();
+  const add = (list) => {
+    for (const e of list) {
+      if (!e.entryId || seen.has(e.entryId)) continue;
       seen.add(e.entryId);
       entries.push(e);
     }
-    if (!knownCount && pageEntries.length < 3) {
-      // likely last page
-      pageCount = p;
+  };
+  add(parseEntriesFromHtml(first));
+
+  for (let p = 2; p <= targetPages; p++) {
+    const html = await politeEksiFetch(`/${slug}?p=${p}`);
+    const pageEntries = parseEntriesFromHtml(html);
+    if (!pageEntries.length) {
+      targetPages = p - 1;
       break;
     }
-    pageCount = Math.max(pageCount, p);
+    add(pageEntries);
+    // If pager lied low but agenda said more, keep going until empty
+    if (p === targetPages && pageEntries.length >= ENTRIES_PER_PAGE && targetPages < MAX_PAGES_PER_TOPIC) {
+      // peek one more if last page was full
+      targetPages = Math.min(targetPages + 1, MAX_PAGES_PER_TOPIC);
+    }
   }
 
-  return { entries, pageCount: Math.max(1, pageCount) };
-}
-
-async function fetchTopicSukela(slug) {
-  // Full şukela archive for the topic
-  const nice = await fetchModePages(slug, SUKELA_MODE);
   return {
     slug,
-    entries: nice.entries,
-    pageCount: nice.pageCount,
-    mode: SUKELA_MODE,
+    entries,
+    pageCount: Math.max(1, targetPages),
+    mode: 'all',
   };
 }
 
-async function fetchAgendaPages() {
+async function fetchAgendaPages(onProgress) {
   const agendaHtml = await politeEksiFetch('/basliklar/gundem');
-  const slugs = extractTopicSlugs(agendaHtml, TOPIC_LIMIT);
-  if (!slugs.length) throw new Error('Gündem listesi okunamadı — Ekşi’de giriş yapıp sayfayı yenileyin');
+  const topics = extractTopics(agendaHtml, TOPIC_LIMIT);
+  if (!topics.length) throw new Error('Gündem listesi okunamadı — Ekşi’de giriş yapıp sayfayı yenileyin');
 
   const topicPages = [];
-  for (const slug of slugs) {
-    topicPages.push(await fetchTopicSukela(slug));
+  for (let i = 0; i < topics.length; i++) {
+    const t = topics[i];
+    if (onProgress) onProgress({ topic: i + 1, total: topics.length, slug: t.slug, entryCount: t.entryCount });
+    topicPages.push(await fetchTopicAllPages(t.slug, t.entryCount));
   }
   return { agendaHtml, topicPages };
 }
@@ -215,6 +222,9 @@ async function syncSession() {
     throw e;
   }
 
+  const totalEntries = pages.topicPages.reduce((s, t) => s + (t.entries?.length || 0), 0);
+  const totalPages = pages.topicPages.reduce((s, t) => s + (t.pageCount || 0), 0);
+
   const res = await fetch(`${settings.apiBaseUrl}/api/ingest`, {
     method: 'PUT',
     headers: {
@@ -235,11 +245,11 @@ async function syncSession() {
   if (refreshFailed) {
     const err = body.refresh.error || 'Ingest başarısız';
     await setLastSync({ ok: false, error: err });
-    return { ...body, warning: err };
+    return { ...body, warning: err, totalEntries, totalPages };
   }
 
   await setLastSync({ ok: true, error: null });
-  return body;
+  return { ...body, totalEntries, totalPages };
 }
 
 async function checkAndSync() {

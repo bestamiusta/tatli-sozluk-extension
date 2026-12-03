@@ -86,9 +86,17 @@ async function run(type, busyLabel) {
       else if (reason === 'no-token') setMessage('ADMIN_TOKEN yok; Options’ı doldurun.', 'err');
       else setMessage(`Atlandı: ${reason}`, 'err');
     } else if (res.data?.result?.warning) {
-      setMessage(`Cookie gönderildi ama refresh: ${res.data.result.warning}`, 'err');
+      setMessage(`Kayıt uyarısı: ${res.data.result.warning}`, 'err');
     } else {
-      setMessage(type === 'SYNC' ? 'Gündem tarayıcıdan çekilip kaydedildi.' : 'Kontrol tamam; gerekirse sync yapıldı.', 'ok');
+      const r = res.data?.result || {};
+      const stats =
+        r.totalEntries != null
+          ? ` ${r.totalEntries} entry / ${r.totalPages || '?'} sayfa.`
+          : '';
+      setMessage(
+        type === 'SYNC' ? `Gündem kaydedildi.${stats}` : `Kontrol tamam.${stats}`,
+        'ok'
+      );
     }
   } finally {
     syncBtn.textContent = prev;
