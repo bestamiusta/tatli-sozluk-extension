@@ -2,17 +2,31 @@
 
 Bu eklenti, tarayıcıdaki `eksisozluk.com` cookie’lerini (HttpOnly dahil) okuyup Tatlı Sözlük backend’ine `PUT /api/session` ile gönderir. Bot korumasını aşmaz; yalnızca sizin tarayıcı oturumunuzu senkronize eder.
 
-## Kurulum (Load unpacked)
+**Repo:** https://github.com/bestamiusta/tatli-sozluk-extension  
+**İndir (zip):** https://github.com/bestamiusta/tatli-sozluk-extension/releases/latest
 
-1. Chrome’da `chrome://extensions` açın.
-2. **Developer mode** açık olsun.
-3. **Load unpacked** → bu klasörü seçin: `tatli-sozluk-extension`.
-4. Eklenti kartındaki **Details → Extension options** (veya popup’taki Ayarlar) ile:
+## Kurulum
+
+### A) Zip ile (önerilen)
+
+1. [Son sürüm zip’ini indirin](https://github.com/bestamiusta/tatli-sozluk-extension/releases/latest/download/tatli-sozluk-extension-v1.0.0.zip) ve açın.
+2. Chrome’da `chrome://extensions` açın.
+3. Sağ üstte **Developer mode** açık olsun.
+4. **Load unpacked** → açılan `tatli-sozluk-extension` klasörünü seçin (`manifest.json` bu klasörün kökünde olmalı).
+5. Eklenti kartında **Details → Extension options**:
    - **API base URL:** `https://tatli-sozluk-backend-production.up.railway.app`
    - **ADMIN_TOKEN:** Railway `tatli-sozluk-backend` servisindeki değer
-5. [eksisozluk.com](https://eksisozluk.com) adresini bu tarayıcıda açın (giriş yapmış oturum tercih edilir).
-6. Eklenti ikonuna tıklayıp **Cookie’yi senkronize et**.
-7. Doğrulama: [API status](https://tatli-sozluk-backend-production.up.railway.app/api/status) → `sessionConfigured: true`, `sessionHealthy: true`.
+6. [eksisozluk.com](https://eksisozluk.com) adresini bu tarayıcıda açın.
+7. Toolbar’daki eklenti ikonuna tıklayıp **Cookie’yi senkronize et**.
+8. Doğrulama: [API status](https://tatli-sozluk-backend-production.up.railway.app/api/status) → `sessionHealthy: true`.
+
+### B) Bu makinedeki klasörden
+
+```text
+/Users/bestamius/tatli-sozluk/tatli-sozluk-extension
+```
+
+Aynı şekilde **Load unpacked** ile bu yolu seçin.
 
 ## Ne yapar?
 
@@ -29,3 +43,12 @@ Bu eklenti, tarayıcıdaki `eksisozluk.com` cookie’lerini (HttpOnly dahil) oku
 ## Özel API URL
 
 Manifest’teki `host_permissions` production Railway host’unu içerir. Farklı bir API host’u kullanacaksanız `manifest.json` içine o origin’i ekleyip eklentiyi yeniden yükleyin.
+
+## Geliştirme
+
+```bash
+# zip yeniden üret
+rm -rf dist && mkdir -p dist/tatli-sozluk-extension
+rsync -a --exclude dist --exclude .git --exclude .DS_Store ./ dist/tatli-sozluk-extension/
+(cd dist && zip -r tatli-sozluk-extension-v1.0.0.zip tatli-sozluk-extension)
+```
