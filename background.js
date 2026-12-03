@@ -8,6 +8,7 @@ const MAX_PAGES_PER_TOPIC = 100;
 /** Cap şükela crawl — evergreen topics can report 20k+ nice pages. */
 const MAX_NICE_PAGES = 25;
 const MAX_DAILY_NICE_PAGES = 10;
+const MAX_CHRONO_PAGES = 30;
 const ENTRIES_PER_PAGE = 10;
 
 let lastRequestAt = 0;
@@ -344,12 +345,16 @@ async function fetchTopicAllPages(slug, agendaEntryCount) {
     console.warn('[tatli] dailynice fetch failed', slug, err.message);
   }
 
-  // 3) Yedek: hiç şükela yoksa kronolojik (rank yok)
-  if (![...byId.values()].some((e) => e.niceRank != null || e.dailyNiceRank != null)) {
-    const chrono = await fetchTopicModePages(slug, null, agendaEntryCount, MAX_PAGES_PER_TOPIC);
+  // 3) Kronolojik (şükelasız) — son sayfalardan geriye (yeniler)
+  try {
+    const chrono = await fetchChronologicalRecent(slug, agendaEntryCount, MAX_CHRONO_PAGES);
     pageCount = Math.max(pageCount, chrono.pageCount);
     chrono.entries.forEach((e) => upsert(e, {}));
+  } catch (err) {
+    console.warn('[tatli] chrono fetch failed', slug, err.message);
   }
+
+  if (!byId.size) throw new Error('Entry okunamadı (şükela/kronolojik boş)');
 
   const rankOrInf = (n) => (n == null || n <= 0 ? Number.POSITIVE_INFINITY : n);
   const entries = [...byId.values()].sort(
@@ -358,8 +363,41 @@ async function fetchTopicAllPages(slug, agendaEntryCount) {
       rankOrInf(a.dailyNiceRank) - rankOrInf(b.dailyNiceRank) ||
       String(b.entryId).localeCompare(String(a.entryId))
   );
-  if (!entries.length) throw new Error('Entry okunamadı (şükela/kronolojik boş)');
   return { entries, pageCount };
+}
+
+/** Bare /slug often lands on last page (newest). Walk backward for recent chrono. */
+async function fetchChronologicalRecent(slug, agendaEntryCount, maxPages) {
+  const first = await politeEksiFetch(`/${encodeURI(slug)}`);
+  const totalFromPager = parsePageCount(first);
+  const currentMatch = first.match(/data-currentpage=["']?(\d+)/i);
+  const currentPage = currentMatch ? parseInt(currentMatch[1], 10) : totalFromPager;
+  const fromAgenda =
+    Number.isFinite(agendaEntryCount) && agendaEntryCount > 0
+      ? Math.ceil(agendaEntryCount / ENTRIES_PER_PAGE)
+      : 1;
+  const totalPages = Math.max(totalFromPager, currentPage, fromAgenda, 1);
+  const start = Math.max(1, totalPages - maxPages + 1);
+
+  const entries = [];
+  const seen = new Set();
+  const add = (list) => {
+    for (const e of list) {
+      if (!e.entryId || seen.has(e.entryId)) continue;
+      seen.add(e.entryId);
+      entries.push(e);
+    }
+  };
+  add(parseEntriesFromHtml(first));
+
+  for (let p = totalPages; p >= start; p--) {
+    if (p === currentPage) continue;
+    const html = await politeEksiFetch(`/${encodeURI(slug)}?p=${p}`, { allowNotFound: true });
+    if (html == null) continue;
+    add(parseEntriesFromHtml(html));
+  }
+
+  return { entries, pageCount: Math.min(maxPages, totalPages) };
 }
 
 async function runSyncJob() {
