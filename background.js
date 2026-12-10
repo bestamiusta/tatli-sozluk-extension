@@ -32,6 +32,7 @@ async function getSettings() {
     agendaSnapshot: null,
     topicFetchMeta: {},
     topicQueue: [],
+    topicQueueActive: [],
   });
   return {
     apiBaseUrl: String(data.apiBaseUrl || DEFAULT_API).replace(/\/$/, ''),
@@ -45,6 +46,7 @@ async function getSettings() {
     agendaSnapshot: data.agendaSnapshot || null,
     topicFetchMeta: data.topicFetchMeta && typeof data.topicFetchMeta === 'object' ? data.topicFetchMeta : {},
     topicQueue: Array.isArray(data.topicQueue) ? data.topicQueue : [],
+    topicQueueActive: Array.isArray(data.topicQueueActive) ? data.topicQueueActive : [],
   };
 }
 
@@ -96,6 +98,7 @@ async function resetSyncState() {
   globalThis.__tatliSync = null;
   await chrome.storage.local.set({
     topicQueue: [],
+    topicQueueActive: [],
     syncProgress: {
       phase: 'error',
       message: 'Sync sıfırlandı.',
@@ -504,6 +507,11 @@ function diffAgenda(prevSnap, topics) {
   return jobs;
 }
 
+function jobPriority(job) {
+  if (job?.reason === 'missing' || job?.reason === 'new') return 0;
+  return 1;
+}
+
 async function enqueueJobs(jobs) {
   if (!jobs.length) return;
   const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
@@ -511,12 +519,106 @@ async function enqueueJobs(jobs) {
   const bySlug = new Map(queue.map((j) => [j.slug, j]));
   for (const job of jobs) {
     const prev = bySlug.get(job.slug);
-    // Prefer full over light if both queued
-    if (!prev || (prev.mode === 'light' && job.mode === 'full')) {
-      bySlug.set(job.slug, job);
+    // Prefer full over light if both queued; missing content always stays a full fetch.
+    if (!prev || (prev.mode === 'light' && job.mode === 'full') || job.reason === 'missing') {
+      const next = job.reason === 'missing' ? { ...job, mode: 'full', reason: 'missing' } : job;
+      if (prev?.reason === 'missing' && next.reason !== 'missing' && next.mode !== 'full') continue;
+      bySlug.set(job.slug, next);
     }
   }
-  await chrome.storage.local.set({ topicQueue: [...bySlug.values()] });
+  const ordered = [...bySlug.values()].sort(
+    (a, b) => jobPriority(a) - jobPriority(b) || (a.rank || 99) - (b.rank || 99)
+  );
+  await chrome.storage.local.set({ topicQueue: ordered });
+}
+
+function topicLacksContent(topic) {
+  if (!topic) return true;
+  if (topic.storedEntryCount === 0) return true;
+  if (topic.filledEntryCount === 0 && topic.storedEntryCount > 0) return true;
+  return false;
+}
+
+async function missingContentJobs(settings, topics) {
+  let remote = [];
+  try {
+    const res = await fetch(`${settings.apiBaseUrl}/api/topics`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    remote = Array.isArray(data.topics) ? data.topics : [];
+  } catch {
+    return [];
+  }
+
+  const bySlug = new Map(remote.map((t) => [t.slug, t]));
+  const source = Array.isArray(topics) && topics.length ? topics : remote;
+  const jobs = [];
+
+  for (const t of source) {
+    if (!t?.slug) continue;
+    const info = bySlug.get(t.slug);
+    if (info && info.storedEntryCount == null) {
+      try {
+        const res = await fetch(`${settings.apiBaseUrl}/api/topics/${encodeURIComponent(t.slug)}`);
+        if (!res.ok) continue;
+        const body = await res.json();
+        const entries = body?.topic?.entries || [];
+        const filled = entries.some((e) => String(e?.content || '').trim());
+        if (!entries.length || !filled) {
+          jobs.push({ ...t, mode: 'full', reason: 'missing' });
+        }
+      } catch {
+        /* next tick retries */
+      }
+      continue;
+    }
+    if (!info || topicLacksContent(info)) {
+      jobs.push({
+        slug: t.slug,
+        title: t.title,
+        url: t.url,
+        entryCount: t.entryCount,
+        rank: t.rank,
+        mode: 'full',
+        reason: 'missing',
+      });
+    }
+  }
+  return jobs;
+}
+
+async function topicHasStoredEntries(settings, slug) {
+  try {
+    const res = await fetch(`${settings.apiBaseUrl}/api/topics/${encodeURIComponent(slug)}`);
+    if (res.status === 404) return false;
+    if (!res.ok) return true;
+    const body = await res.json();
+    return Array.isArray(body?.topic?.entries) && body.topic.entries.length > 0;
+  } catch {
+    return true;
+  }
+}
+
+/** Recent pages first, so a titled topic gets readable content before the long crawl finishes. */
+async function fetchTopicSeed(slug, agendaEntryCount) {
+  return fetchChronologicalRecent(slug, agendaEntryCount, 2);
+}
+
+async function restoreActiveJobs() {
+  const { topicQueue, topicQueueActive } = await chrome.storage.local.get({
+    topicQueue: [],
+    topicQueueActive: [],
+  });
+  const active = Array.isArray(topicQueueActive) ? topicQueueActive : [];
+  if (!active.length) return;
+  const queue = Array.isArray(topicQueue) ? [...topicQueue] : [];
+  const seen = new Set(queue.map((j) => j.slug));
+  for (const job of active) {
+    if (!job?.slug || seen.has(job.slug)) continue;
+    queue.unshift(job);
+    seen.add(job.slug);
+  }
+  await chrome.storage.local.set({ topicQueue: queue, topicQueueActive: [] });
 }
 
 async function markTopicFetched(slug, mode) {
@@ -550,6 +652,50 @@ async function staleRotationJobs(topics, settings) {
 
 const MAX_JOB_ATTEMPTS = 3;
 
+async function syncQueuedTopic(settings, job) {
+  let seeded = false;
+  const empty = !(await topicHasStoredEntries(settings, job.slug));
+  if (empty) {
+    try {
+      const seed = await fetchTopicSeed(job.slug, job.entryCount);
+      if (seed.entries.length) {
+        await adminFetch(settings, '/api/ingest-topic', {
+          ...job,
+          entries: seed.entries,
+          pageCount: seed.pageCount,
+          inAgenda: true,
+          merge: true,
+        });
+        seeded = true;
+      }
+    } catch (err) {
+      console.warn('[tatli] seed fetch failed', job.slug, err.message);
+    }
+  }
+
+  try {
+    const fetchFn = job.mode === 'full' ? fetchTopicFull : fetchTopicLight;
+    const { entries, pageCount } = await fetchFn(job.slug, job.entryCount);
+    if (!entries.length) throw new Error('Entry okunamadı (boş sonuç)');
+    const saved = await adminFetch(settings, '/api/ingest-topic', {
+      ...job,
+      entries,
+      pageCount,
+      inAgenda: true,
+      merge: job.mode === 'light' || seeded,
+    });
+    if (!saved?.stored) throw new Error('İçerik kaydedilemedi');
+    await markTopicFetched(job.slug, job.mode);
+    return { ok: true, slug: job.slug, n: entries.length };
+  } catch (err) {
+    if (seeded || (await topicHasStoredEntries(settings, job.slug))) {
+      await markTopicFetched(job.slug, 'light');
+      return { ok: true, slug: job.slug, n: 0, partial: true };
+    }
+    throw err;
+  }
+}
+
 async function processTopicQueue(settings) {
   const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
   let queue = Array.isArray(topicQueue) ? [...topicQueue] : [];
@@ -557,7 +703,7 @@ async function processTopicQueue(settings) {
 
   const parallel = settings.maxParallel || DEFAULT_PARALLEL;
   const batch = queue.splice(0, parallel);
-  await chrome.storage.local.set({ topicQueue: queue });
+  await chrome.storage.local.set({ topicQueue: queue, topicQueueActive: batch });
 
   await setProgress({
     phase: 'queue',
@@ -570,27 +716,23 @@ async function processTopicQueue(settings) {
   const results = await Promise.all(
     batch.map(async (job) => {
       try {
-        const fetchFn = job.mode === 'full' ? fetchTopicFull : fetchTopicLight;
-        const { entries, pageCount } = await fetchFn(job.slug, job.entryCount);
-        await adminFetch(settings, '/api/ingest-topic', {
-          ...job,
-          entries,
-          pageCount,
-          inAgenda: true,
-          merge: job.mode === 'light',
-        });
-        await markTopicFetched(job.slug, job.mode);
-        return { ok: true, slug: job.slug, n: entries.length };
+        return await syncQueuedTopic(settings, job);
       } catch (err) {
         const attempts = (job.attempts || 0) + 1;
         console.warn('[tatli] queue job failed', job.slug, err.message, `attempt=${attempts}`);
         if (attempts < MAX_JOB_ATTEMPTS) {
-          retry.push({ ...job, attempts, mode: attempts >= 2 ? 'light' : job.mode });
+          retry.push({
+            ...job,
+            attempts,
+            mode: job.reason === 'missing' || job.reason === 'new' ? 'full' : attempts >= 2 ? 'light' : job.mode,
+          });
         }
         return { ok: false, slug: job.slug, error: err.message, attempts };
       }
     })
   );
+
+  await chrome.storage.local.set({ topicQueueActive: [] });
 
   if (retry.length) await enqueueJobs(retry);
 
@@ -618,11 +760,14 @@ async function drainQueueOnly() {
   if (syncRunning) return { skipped: true, reason: 'busy' };
   const settings = await getSettings();
   if (!settings.adminToken) return { skipped: true, reason: 'no-token' };
-  const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
-  if (!Array.isArray(topicQueue) || !topicQueue.length) return { skipped: true, reason: 'empty' };
 
   syncRunning = true;
   try {
+    await restoreActiveJobs();
+    const missing = await missingContentJobs(settings);
+    if (missing.length) await enqueueJobs(missing);
+    const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
+    if (!Array.isArray(topicQueue) || !topicQueue.length) return { skipped: true, reason: 'empty' };
     if ((await cookieCount()) === 0) throw new Error('Ekşi cookie yok — eksisozluk.com’u bu tarayıcıda açın');
     const result = await processTopicQueue(settings);
     if (result.failed && !result.ok) {
@@ -657,6 +802,7 @@ async function runAgendaTick() {
     if ((await cookieCount()) === 0) throw new Error('Ekşi cookie yok — eksisozluk.com’u bu tarayıcıda açın');
 
     // Always try leftover queue first so a prior interrupt doesn't leave "Hata · kuyruk N"
+    await restoreActiveJobs();
     const prior = (await chrome.storage.local.get({ topicQueue: [] })).topicQueue || [];
     if (prior.length) {
       await processTopicQueue(settings);
@@ -674,7 +820,8 @@ async function runAgendaTick() {
     const prevSnap = settings.agendaSnapshot;
     const diffJobs = diffAgenda(prevSnap, topics);
     const rotJobs = await staleRotationJobs(topics, settings);
-    await enqueueJobs([...diffJobs, ...rotJobs]);
+    const missingJobs = await missingContentJobs(settings, topics);
+    await enqueueJobs([...missingJobs, ...diffJobs, ...rotJobs]);
     await chrome.storage.local.set({ agendaSnapshot: snapshotFromTopics(topics) });
 
     const { topicQueue } = await chrome.storage.local.get({ topicQueue: [] });
@@ -722,7 +869,7 @@ async function runSyncJob() {
 
     await setProgress({ phase: 'agenda', message: 'Gündem sıralaması kaydediliyor…', topic: 0, total: topics.length });
     await adminFetch(settings, '/api/agenda', { topics });
-    await chrome.storage.local.set({ agendaSnapshot: snapshotFromTopics(topics), topicQueue: [] });
+    await chrome.storage.local.set({ agendaSnapshot: snapshotFromTopics(topics), topicQueue: [], topicQueueActive: [] });
 
     const skipped = [];
     for (let i = 0; i < topics.length; i++) {
@@ -735,7 +882,24 @@ async function runSyncJob() {
         slug: t.slug,
       });
       try {
+        if (!(await topicHasStoredEntries(settings, t.slug))) {
+          try {
+            const seed = await fetchTopicSeed(t.slug, t.entryCount);
+            if (seed.entries.length) {
+              await adminFetch(settings, '/api/ingest-topic', {
+                ...t,
+                entries: seed.entries,
+                pageCount: seed.pageCount,
+                inAgenda: true,
+                merge: true,
+              });
+            }
+          } catch (seedErr) {
+            console.warn('[tatli] seed fetch failed', t.slug, seedErr.message);
+          }
+        }
         const { entries, pageCount } = await fetchTopicFull(t.slug, t.entryCount);
+        if (!entries.length) throw new Error('Entry okunamadı (boş sonuç)');
         await adminFetch(settings, '/api/ingest-topic', {
           ...t,
           entries,
@@ -802,7 +966,7 @@ async function checkAndSync() {
 async function getState() {
   const syncProgress = await resolveProgress();
   const settings = await getSettings();
-  const queueLength = settings.topicQueue.length;
+  const queueLength = settings.topicQueue.length + settings.topicQueueActive.length;
 
   // Resume leftover queue after SW restart (fire-and-forget).
   if (!syncRunning && queueLength > 0) {
